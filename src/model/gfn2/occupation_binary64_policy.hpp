@@ -396,6 +396,18 @@ XTBLOOM_OCCUPATION_HD inline double published_occupation(const double* eigenvalu
   return baseline_occupation(eigenvalues, orbital, temperature, root);
 }
 
+XTBLOOM_OCCUPATION_HD inline double published_occupation_cached(const double* base_occupations,
+                                                                std::int64_t orbital,
+                                                                const Publication& publication) {
+  for (int correction = publication.correction_count; correction > 0; --correction) {
+    const Correction& selected = publication.corrections[correction - 1];
+    if (orbital >= selected.begin && orbital < selected.end) {
+      return selected.occupation;
+    }
+  }
+  return base_occupations[orbital];
+}
+
 struct Candidate {
   bool found = false;
   double error = kMaximum;
@@ -418,11 +430,14 @@ XTBLOOM_OCCUPATION_HD inline bool better_candidate(double error, bool fractional
 
 XTBLOOM_OCCUPATION_HD inline double compensated_publication_error(
     const double* eigenvalues, std::int64_t count, double temperature, const Root& root,
-    const Publication& publication, bool solve_holes, double target) {
+    const Publication& publication, bool solve_holes, double target,
+    const double* base_occupations = nullptr) {
   CompensatedSum sum{};
   for (std::int64_t orbital = 0; orbital < count; ++orbital) {
     const double occupation =
-        published_occupation(eigenvalues, orbital, temperature, root, publication);
+        base_occupations != nullptr
+            ? published_occupation_cached(base_occupations, orbital, publication)
+            : published_occupation(eigenvalues, orbital, temperature, root, publication);
     add_compensated(sum, solve_holes ? 1.0 - occupation : occupation);
   }
   return absolute((sum.value - target) - sum.compensation);
@@ -444,11 +459,14 @@ XTBLOOM_OCCUPATION_HD inline void add_double_double(DoubleDouble& total, double 
 
 XTBLOOM_OCCUPATION_HD inline DoubleDouble audited_publication_residual(
     const double* eigenvalues, std::int64_t count, double temperature, const Root& root,
-    const Publication& publication, bool solve_holes, double target) {
+    const Publication& publication, bool solve_holes, double target,
+    const double* base_occupations = nullptr) {
   DoubleDouble total{};
   for (std::int64_t orbital = 0; orbital < count; ++orbital) {
     const double occupation =
-        published_occupation(eigenvalues, orbital, temperature, root, publication);
+        base_occupations != nullptr
+            ? published_occupation_cached(base_occupations, orbital, publication)
+            : published_occupation(eigenvalues, orbital, temperature, root, publication);
     add_double_double(total, solve_holes ? 1.0 - occupation : occupation);
   }
   add_double_double(total, -target);
@@ -476,9 +494,10 @@ XTBLOOM_OCCUPATION_HD inline bool double_double_within(const DoubleDouble& resid
 
 XTBLOOM_OCCUPATION_HD inline bool audited_publication_within(
     const double* eigenvalues, std::int64_t count, double temperature, const Root& root,
-    const Publication& publication, bool solve_holes, double target, double tolerance) {
-  const DoubleDouble residual = audited_publication_residual(eigenvalues, count, temperature, root,
-                                                             publication, solve_holes, target);
+    const Publication& publication, bool solve_holes, double target, double tolerance,
+    const double* base_occupations = nullptr) {
+  const DoubleDouble residual = audited_publication_residual(
+      eigenvalues, count, temperature, root, publication, solve_holes, target, base_occupations);
   return double_double_within(residual, tolerance);
 }
 
@@ -498,22 +517,39 @@ XTBLOOM_OCCUPATION_HD inline double publication_entropy(const double* eigenvalue
   return entropy.value;
 }
 
+/*
+ * Optional base_occupations buffer (length >= count) holds precomputed
+ * baseline_occupation(eigenvalues, orbital, temperature, root) values. When
+ * provided, select_publication avoids O(count^2) repeated exp() evaluations
+ * while keeping the exact Kahan and double-double audit sums bit-for-bit
+ * identical to the uncached evaluation.
+ */
 XTBLOOM_OCCUPATION_HD inline bool select_publication(const double* eigenvalues, std::int64_t count,
                                                      double target, double temperature,
                                                      bool solve_holes, const Root& root,
-                                                     Publication& publication) {
+                                                     Publication& publication,
+                                                     const double* base_occupations = nullptr) {
   publication = {};
   const double strict_tolerance = 64.0 * kEpsilon * target;
   publication.compensated_error = compensated_publication_error(
-      eigenvalues, count, temperature, root, publication, solve_holes, target);
+      eigenvalues, count, temperature, root, publication, solve_holes, target, base_occupations);
   if (audited_publication_within(eigenvalues, count, temperature, root, publication, solve_holes,
-                                 target, strict_tolerance)) {
+                                 target, strict_tolerance, base_occupations)) {
     return true;
   }
 
   for (int phase = 0; phase < 2; ++phase) {
     Candidate strict{};
     Candidate relaxed{};
+    /* Base double-double residual for the current publication lets us reject
+     * candidates that are far outside any acceptance tolerance without running
+     * an O(count) verification scan. The safety margin is conservative enough
+     * that every mathematically admissible candidate still undergoes the exact
+     * double-double audit. */
+    const DoubleDouble phase_residual = audited_publication_residual(
+        eigenvalues, count, temperature, root, publication, solve_holes, target, base_occupations);
+    const double phase_residual_approx = phase_residual.high + phase_residual.low;
+    const double prefilter_margin = 64.0 * kEpsilon * (static_cast<double>(count) + target + 1.0);
     for (std::int64_t begin = 0; begin < count;) {
       std::int64_t end = begin + 1;
       while (end < count && eigenvalues[end] == eigenvalues[begin]) {
@@ -521,14 +557,18 @@ XTBLOOM_OCCUPATION_HD inline bool select_publication(const double* eigenvalues, 
       }
       const std::int64_t block_count = end - begin;
       const double old_occupation =
-          published_occupation(eigenvalues, begin, temperature, root, publication);
+          base_occupations != nullptr
+              ? published_occupation_cached(base_occupations, begin, publication)
+              : published_occupation(eigenvalues, begin, temperature, root, publication);
       CompensatedSum other{};
       for (std::int64_t orbital = 0; orbital < count; ++orbital) {
         if (orbital >= begin && orbital < end) {
           continue;
         }
         const double occupation =
-            published_occupation(eigenvalues, orbital, temperature, root, publication);
+            base_occupations != nullptr
+                ? published_occupation_cached(base_occupations, orbital, publication)
+                : published_occupation(eigenvalues, orbital, temperature, root, publication);
         add_compensated(other, solve_holes ? 1.0 - occupation : occupation);
       }
       const double desired_block_quantity = (target - other.value) + other.compensation;
@@ -546,6 +586,11 @@ XTBLOOM_OCCUPATION_HD inline bool select_publication(const double* eigenvalues, 
           adjacent(old_occupation, -kMaximum),
           adjacent(old_occupation, kMaximum),
       };
+      const double old_quantity = solve_holes ? 1.0 - old_occupation : old_occupation;
+      const double relaxed_tolerance = kRepresentableErrorScale * static_cast<double>(block_count);
+      const double max_block_tolerance = (phase == 0 && block_count > 1)
+                                             ? maximum(strict_tolerance, relaxed_tolerance)
+                                             : strict_tolerance;
       for (int candidate_index = 0; candidate_index < 8; ++candidate_index) {
         const double block_occupation = candidates[candidate_index];
         bool duplicate = false;
@@ -560,23 +605,31 @@ XTBLOOM_OCCUPATION_HD inline bool select_publication(const double* eigenvalues, 
         if (trial.correction_count >= 2) {
           continue;
         }
+        const double new_quantity = solve_holes ? 1.0 - block_occupation : block_occupation;
+        const double predicted_residual = phase_residual_approx + static_cast<double>(block_count) *
+                                                                      (new_quantity - old_quantity);
+        if (finite(predicted_residual) &&
+            absolute(predicted_residual) > max_block_tolerance + prefilter_margin) {
+          continue;
+        }
         trial.corrections[trial.correction_count++] = {begin, end, block_occupation};
-        const double error = compensated_publication_error(eigenvalues, count, temperature, root,
-                                                           trial, solve_holes, target);
         const bool fractional = block_occupation > 0.0 && block_occupation < 1.0;
-        if (audited_publication_within(eigenvalues, count, temperature, root, trial, solve_holes,
-                                       target, strict_tolerance) &&
-            better_candidate(error, fractional, begin, block_occupation, strict)) {
+        const DoubleDouble trial_residual = audited_publication_residual(
+            eigenvalues, count, temperature, root, trial, solve_holes, target, base_occupations);
+        const bool passes_strict = double_double_within(trial_residual, strict_tolerance);
+        const bool passes_relaxed = phase == 0 && block_count > 1 &&
+                                    double_double_within(trial_residual, relaxed_tolerance);
+        if (!passes_strict && !passes_relaxed) {
+          continue;
+        }
+        const double error = compensated_publication_error(
+            eigenvalues, count, temperature, root, trial, solve_holes, target, base_occupations);
+        if (passes_strict && better_candidate(error, fractional, begin, block_occupation, strict)) {
           strict = {true, error, fractional, begin, end, block_occupation, strict_tolerance};
         }
-        if (phase == 0 && block_count > 1) {
-          const double relaxed_tolerance =
-              kRepresentableErrorScale * static_cast<double>(block_count);
-          if (audited_publication_within(eigenvalues, count, temperature, root, trial, solve_holes,
-                                         target, relaxed_tolerance) &&
-              better_candidate(error, fractional, begin, block_occupation, relaxed)) {
-            relaxed = {true, error, fractional, begin, end, block_occupation, relaxed_tolerance};
-          }
+        if (passes_relaxed &&
+            better_candidate(error, fractional, begin, block_occupation, relaxed)) {
+          relaxed = {true, error, fractional, begin, end, block_occupation, relaxed_tolerance};
         }
       }
       begin = end;
@@ -585,7 +638,8 @@ XTBLOOM_OCCUPATION_HD inline bool select_publication(const double* eigenvalues, 
     if (!selected.found) {
       return publication.relaxed &&
              audited_publication_within(eigenvalues, count, temperature, root, publication,
-                                        solve_holes, target, publication.relaxed_tolerance);
+                                        solve_holes, target, publication.relaxed_tolerance,
+                                        base_occupations);
     }
     publication.corrections[publication.correction_count++] = {selected.begin, selected.end,
                                                                selected.occupation};
@@ -599,10 +653,11 @@ XTBLOOM_OCCUPATION_HD inline bool select_publication(const double* eigenvalues, 
     publication.relaxed_tolerance = selected.tolerance;
   }
   return audited_publication_within(eigenvalues, count, temperature, root, publication, solve_holes,
-                                    target, strict_tolerance) ||
+                                    target, strict_tolerance, base_occupations) ||
          (publication.relaxed &&
           audited_publication_within(eigenvalues, count, temperature, root, publication,
-                                     solve_holes, target, publication.relaxed_tolerance));
+                                     solve_holes, target, publication.relaxed_tolerance,
+                                     base_occupations));
 }
 
 XTBLOOM_OCCUPATION_HD inline double root_acceptance_tolerance(double target, const Root& root) {

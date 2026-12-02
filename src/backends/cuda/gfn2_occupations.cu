@@ -115,9 +115,15 @@ __device__ bool fill_one_spin(const double* eigenvalues, std::int64_t count, dou
    * occupation across it. The retry merely changes the translated reference;
    * this ordinary acceptance gate still decides whether the root is usable.
    */
+  /* Precompute baseline Fermi-Dirac occupations once so select_publication avoids
+   * O(count^2) repeated exp() evaluations if a publication correction is needed. */
+  for (std::int64_t orbital = 0; orbital < count; ++orbital) {
+    occupations[orbital] =
+        occupation_policy::baseline_occupation(eigenvalues, orbital, temperature, root);
+  }
   occupation_policy::Publication publication{};
   if (!occupation_policy::select_publication(eigenvalues, count, quantity_target, temperature,
-                                             solve_holes, root, publication)) {
+                                             solve_holes, root, publication, occupations)) {
     *error = Gfn2OccupationsDeviceError::kElectronConservationFailure;
     return false;
   }
@@ -144,12 +150,23 @@ __device__ bool fill_one_spin(const double* eigenvalues, std::int64_t count, dou
     result->chemical_potential = occupation_policy::saturated_affine(
         root.energy_reference, canonical_scaled_mu, temperature);
   }
-  for (std::int64_t orbital = 0; orbital < count; ++orbital) {
-    occupations[orbital] = occupation_policy::published_occupation(eigenvalues, orbital,
-                                                                   temperature, root, publication);
+  for (int correction = 0; correction < publication.correction_count; ++correction) {
+    const auto& selected = publication.corrections[correction];
+    for (std::int64_t orbital = selected.begin; orbital < selected.end; ++orbital) {
+      occupations[orbital] = selected.occupation;
+    }
   }
-  const double entropy =
-      occupation_policy::publication_entropy(eigenvalues, count, temperature, root, publication);
+  occupation_policy::CompensatedSum entropy_sum{};
+  for (std::int64_t orbital = 0; orbital < count; ++orbital) {
+    const double occupation = occupations[orbital];
+    if (occupation > 0.0 && occupation < 1.0) {
+      const double hole = 1.0 - occupation;
+      occupation_policy::add_compensated(entropy_sum,
+                                         -occupation * occupation_policy::logarithm(occupation) -
+                                             hole * occupation_policy::logarithm(hole));
+    }
+  }
+  const double entropy = entropy_sum.value;
   if (!isfinite(result->chemical_potential) || !isfinite(entropy)) {
     *error = Gfn2OccupationsDeviceError::kNonfiniteEntropy;
     return false;
@@ -167,6 +184,7 @@ struct OccupationsSharedState {
   int error;
   bool silent_skip;
   bool use_serial;
+  bool spin_use_serial;
   bool done;
   bool spacing_exhausted;
   std::int64_t begin;
@@ -185,6 +203,8 @@ struct OccupationsSharedState {
   occupation_policy::Publication publication;
   double partial_value[kOccupationsThreads];
   double partial_compensation[kOccupationsThreads];
+  double warp_value[kOccupationsThreads / 32];
+  double warp_compensation[kOccupationsThreads / 32];
   SpinResult spin_results[2];
 };
 
@@ -198,11 +218,25 @@ __device__ double cooperative_compensated_sum(ValueAt value_at, std::int64_t cou
   state.partial_value[tid] = partial.value;
   state.partial_compensation[tid] = partial.compensation;
   __syncthreads();
+  /* Deterministic two-level reduction (4 groups of 32 -> 1) cuts serial work on
+   * tid == 0 during bisection while preserving fixed summation order. */
+  constexpr int kGroups = kOccupationsThreads / 32;
+  if (tid < kGroups) {
+    occupation_policy::CompensatedSum group{};
+    const int base = tid * 32;
+    for (int offset = 0; offset < 32; ++offset) {
+      occupation_policy::add_compensated(
+          group, state.partial_value[base + offset] - state.partial_compensation[base + offset]);
+    }
+    state.warp_value[tid] = group.value;
+    state.warp_compensation[tid] = group.compensation;
+  }
+  __syncthreads();
   if (tid == 0) {
     occupation_policy::CompensatedSum total{};
-    for (int thread = 0; thread < kOccupationsThreads; ++thread) {
-      occupation_policy::add_compensated(
-          total, state.partial_value[thread] - state.partial_compensation[thread]);
+    for (int group = 0; group < kGroups; ++group) {
+      occupation_policy::add_compensated(total,
+                                         state.warp_value[group] - state.warp_compensation[group]);
     }
     state.reduced_value = total.value;
   }
@@ -245,12 +279,13 @@ __device__ void fill_one_spin_cooperatively(const double* eigenvalues, std::int6
                                             OccupationsSharedState& state) {
   if (tid == 0) {
     state.spin_results[spin] = {};
+    state.spin_use_serial = state.use_serial;
     state.done = false;
     state.spacing_exhausted = false;
   }
   __syncthreads();
 
-  if (state.use_serial) {
+  if (state.spin_use_serial) {
     serial_fill_cooperatively(eigenvalues, count, electron_count, temperature, occupations, spin,
                               tid, state);
     return;
@@ -342,17 +377,21 @@ __device__ void fill_one_spin_cooperatively(const double* eigenvalues, std::int6
     if (!isfinite(state.lower) || !isfinite(state.upper) || !(state.lower < state.upper) ||
         !isfinite(lower_quantity) || !isfinite(upper_quantity) || !bracketed) {
       /* Preserve the shared policy's exact diagnostic before reporting failure. */
-      state.use_serial = true;
+      state.spin_use_serial = true;
     }
   }
   __syncthreads();
-  if (state.use_serial) {
+  if (state.spin_use_serial) {
     serial_fill_cooperatively(eigenvalues, count, electron_count, temperature, occupations, spin,
                               tid, state);
     return;
   }
 
-  const double tolerance = 64.0 * occupation_policy::kEpsilon * state.quantity_target;
+  /* Bisect slightly tighter than the 64*eps double-double publication audit so
+   * small rounding differences between cooperative fermi_hole_value sums and
+   * audited (1 - fermi_value) sums do not needlessly trigger select_publication's
+   * correction search on well-conditioned spectra. */
+  const double tolerance = 16.0 * occupation_policy::kEpsilon * state.quantity_target;
   for (int iteration = 0; iteration < occupation_policy::kMaximumRootIterations; ++iteration) {
     if (tid == 0) {
       state.middle = occupation_policy::stable_middle(state.lower, state.upper);
@@ -363,7 +402,7 @@ __device__ void fill_one_spin_cooperatively(const double* eigenvalues, std::int6
                              state.solve_holes, tid, state);
     if (tid == 0) {
       if (!isfinite(quantity)) {
-        state.use_serial = true;
+        state.spin_use_serial = true;
         state.done = true;
       } else if (occupation_policy::absolute(quantity - state.quantity_target) <= tolerance) {
         state.lower = state.middle;
@@ -394,23 +433,31 @@ __device__ void fill_one_spin_cooperatively(const double* eigenvalues, std::int6
     state.root.spacing_exhausted = state.spacing_exhausted;
   }
   __syncthreads();
-  const double solved_quantity =
-      cooperative_quantity(eigenvalues, count, state.root.energy_reference, state.root.scaled_mu,
-                           temperature, state.solve_holes, tid, state);
+  /* Populate baseline occupations cooperatively once; select_publication reuses
+   * them directly without repeating exp() on thread 0. */
+  for (std::int64_t orbital = tid; orbital < count; orbital += kOccupationsThreads) {
+    occupations[orbital] =
+        occupation_policy::baseline_occupation(eigenvalues, orbital, temperature, state.root);
+  }
+  __syncthreads();
+  const auto quantity_from_occ = [&](std::int64_t orbital) {
+    return state.solve_holes ? 1.0 - occupations[orbital] : occupations[orbital];
+  };
+  const double solved_quantity = cooperative_compensated_sum(quantity_from_occ, count, tid, state);
   if (tid == 0) {
     state.root.quantity = solved_quantity;
     state.publication = {};
-    if (state.use_serial || state.root.spacing_exhausted || !isfinite(solved_quantity) ||
+    if (state.spin_use_serial || state.root.spacing_exhausted || !isfinite(solved_quantity) ||
         !occupation_policy::select_publication(eigenvalues, count, state.quantity_target,
                                                temperature, state.solve_holes, state.root,
-                                               state.publication) ||
+                                               state.publication, occupations) ||
         state.publication.correction_count != 0 || state.publication.relaxed) {
-      state.use_serial = true;
+      state.spin_use_serial = true;
     } else {
       const double root_tolerance =
           occupation_policy::root_acceptance_tolerance(state.quantity_target, state.root);
       if (occupation_policy::absolute(solved_quantity - state.quantity_target) > root_tolerance) {
-        state.use_serial = true;
+        state.spin_use_serial = true;
       } else {
         state.spin_results[spin].chemical_potential = occupation_policy::saturated_affine(
             state.root.energy_reference, state.root.scaled_mu, temperature);
@@ -418,17 +465,13 @@ __device__ void fill_one_spin_cooperatively(const double* eigenvalues, std::int6
     }
   }
   __syncthreads();
-  if (state.use_serial) {
+  if (state.spin_use_serial) {
     serial_fill_cooperatively(eigenvalues, count, electron_count, temperature, occupations, spin,
                               tid, state);
     return;
   }
-
-  for (std::int64_t orbital = tid; orbital < count; orbital += kOccupationsThreads) {
-    occupations[orbital] = occupation_policy::published_occupation(
-        eigenvalues, orbital, temperature, state.root, state.publication);
-  }
-  __syncthreads();
+  /* occupations[] already holds baseline_occupation() for every orbital and
+   * correction_count == 0 on this fast path. */
   const auto entropy_at = [&](std::int64_t orbital) {
     const double occupation = occupations[orbital];
     if (occupation > 0.0 && occupation < 1.0) {
@@ -564,7 +607,24 @@ __global__ void evaluate_kernel(Gfn2OccupationsDeviceBatch batch, Gfn2Wavefuncti
   }
 
   const std::int64_t occupation_base = state.begin * 2;
+  const bool identical_restricted_spins =
+      state.spin_channels == 1u &&
+      batch.electron_counts[system * 2] == batch.electron_counts[system * 2 + 1];
   for (int spin = 0; spin < 2; ++spin) {
+    if (spin == 1 && identical_restricted_spins) {
+      /* Restricted closed-shell channels share identical spectrum and electron
+       * counts; copy spin 0 outputs directly instead of solving twice. */
+      double* const spin0 = workspace.occupation_scratch + occupation_base;
+      double* const spin1 = spin0 + state.count;
+      for (std::int64_t orbital = tid; orbital < state.count; orbital += kOccupationsThreads) {
+        spin1[orbital] = spin0[orbital];
+      }
+      if (tid == 0) {
+        state.spin_results[1] = state.spin_results[0];
+      }
+      __syncthreads();
+      break;
+    }
     const std::int64_t spectrum_begin =
         state.spin_orbital_begin +
         (state.spin_channels == 2u ? static_cast<std::int64_t>(spin) * state.count : 0);

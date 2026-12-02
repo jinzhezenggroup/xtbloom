@@ -13189,10 +13189,16 @@ xtbloom_status_t Gfn2CudaExecutionCache::prepare_topology_only(
           make_topology_only_seed(*topology, options, key, positions, point_positions, point_values,
                                   point_gammas, periodic_shifts, periodic_response, error);
       if (status == XTBLOOM_STATUS_SUCCESS) {
+        /* Build the asynchronous request execution graph lazily on first
+         * enqueue (matching prepare_host). Synchronous plan execution uses the
+         * device-resident early-stop SCC loop directly and never launches the
+         * bounded-unrolled request graph, so constructing it eagerly at plan
+         * creation wastes seconds of graph instantiation time and device memory
+         * for large max_iterations / multi-system batches. */
         status = impl_->build_candidate(std::move(key), std::move(positions),
                                         std::move(point_positions), std::move(point_values),
                                         std::move(point_gammas), std::move(periodic_shifts),
-                                        std::move(periodic_response), candidate, error, true);
+                                        std::move(periodic_response), candidate, error, false);
       }
     } catch (const std::bad_alloc&) {
       error = "failed to allocate host metadata for the CUDA GFN2 runtime candidate";
