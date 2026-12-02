@@ -91,6 +91,17 @@ bound indicates genuine electron non-conservation and still fails deterministica
 spectra retain the strict publication tolerance, and the zero-temperature Aufbau path is unaffected.
 See issue #31 for the original representability question.
 
+On CUDA (`src/backends/cuda/gfn2_occupations.cu` and `src/model/gfn2/occupation_binary64_policy.hpp`),
+cooperative bisection (`count >= 64`) uses a deterministic two-level block reduction and stops at a
+tighter `16 * eps_double * target` threshold so 1-ULP differences between cooperative
+`fermi_hole_value` sums and double-double audited `1 - fermi_value` sums do not needlessly enter
+`select_publication`'s correction search on well-conditioned spectra. Both serial and cooperative
+paths precompute baseline Fermi-Dirac occupations once before calling `select_publication`, which
+applies a conservative double-double residual prefilter to skip impossible candidates without
+changing the audited selection bit-for-bit. Serial fallback is isolated per spin channel, and
+closed-shell restricted systems (`spin_channels == 1` with equal alpha and beta electron counts)
+copy spin-0 outputs directly to spin 1.
+
 ### Cross-engine degenerate-occupation evidence
 
 The representability policy above is observable through the public API, rather
