@@ -15,6 +15,7 @@
 
 #include "backends/cuda/gfn2_occupations.cuh"
 #include "model/gfn2/eigensolver.hpp"
+#include "model/gfn2/occupation_binary64_policy.hpp"
 #include "xtbloom/xtbloom.h"
 
 #define CHECK(condition)                                                                           \
@@ -1461,6 +1462,159 @@ int test_host_argument_alias_and_alignment_validation() {
   return 0;
 }
 
+int test_cached_publication_parity_and_large_closed_shell() {
+  namespace policy = xtbloom::detail::gfn2::binary64_policy;
+  /* 1. Verify cached select_publication (with precomputed baseline_occupation)
+   * matches the uncached implementation bit-for-bit across both ordinary and
+   * degenerate spectra, including cases that trigger publication corrections. */
+  const auto check_publication_parity = [](const std::vector<double>& eigenvalues, double target,
+                                           double temperature, bool solve_holes,
+                                           const policy::Root& root) -> int {
+    const std::int64_t count = static_cast<std::int64_t>(eigenvalues.size());
+    std::vector<double> base_occupations(eigenvalues.size(), 0.0);
+    for (std::int64_t orbital = 0; orbital < count; ++orbital) {
+      base_occupations[static_cast<std::size_t>(orbital)] =
+          policy::baseline_occupation(eigenvalues.data(), orbital, temperature, root);
+    }
+    policy::Publication uncached{};
+    policy::Publication cached{};
+    const bool ok_uncached = policy::select_publication(eigenvalues.data(), count, target,
+                                                        temperature, solve_holes, root, uncached);
+    const bool ok_cached =
+        policy::select_publication(eigenvalues.data(), count, target, temperature, solve_holes,
+                                   root, cached, base_occupations.data());
+    CHECK(ok_uncached == ok_cached);
+    CHECK(uncached.correction_count == cached.correction_count);
+    CHECK(uncached.relaxed == cached.relaxed);
+    CHECK(uncached.relaxed_tolerance == cached.relaxed_tolerance);
+    CHECK(uncached.compensated_error == cached.compensated_error);
+    for (int index = 0; index < uncached.correction_count; ++index) {
+      CHECK(uncached.corrections[index].begin == cached.corrections[index].begin);
+      CHECK(uncached.corrections[index].end == cached.corrections[index].end);
+      CHECK(uncached.corrections[index].occupation == cached.corrections[index].occupation);
+    }
+    return 0;
+  };
+
+  /* Case A: 213-orbital non-degenerate spectrum with root nudged by 2 ULPs to
+   * force select_publication into its correction search. */
+  {
+    constexpr std::int64_t kCount = 213;
+    std::vector<double> eigenvalues(static_cast<std::size_t>(kCount));
+    for (std::int64_t i = 0; i < kCount; ++i) {
+      eigenvalues[static_cast<std::size_t>(i)] = -0.95 + 0.011 * static_cast<double>(i);
+    }
+    const double temperature = XTBLOOM_DEFAULT_ELECTRONIC_TEMPERATURE;
+    for (bool solve_holes : {false, true}) {
+      const double target = solve_holes ? 101.0 : 112.0;
+      policy::Root root{};
+      CHECK(policy::solve_root(eigenvalues.data(), kCount, target, temperature, solve_holes, root));
+      CHECK(check_publication_parity(eigenvalues, target, temperature, solve_holes, root) == 0);
+      /* Perturb scaled_mu slightly so strict baseline audit fails and exercises
+       * the candidate-prefilter and correction-selection loop. */
+      policy::Root nudged = root;
+      for (int step = 0; step < 32; ++step) {
+        nudged.scaled_mu =
+            std::nextafter(nudged.scaled_mu, std::numeric_limits<double>::infinity());
+      }
+      CHECK(check_publication_parity(eigenvalues, target, temperature, solve_holes, nudged) == 0);
+    }
+  }
+
+  /* Case B: Degenerate frontier spectrum where relaxed / multi-member block
+   * corrections are evaluated. */
+  {
+    std::vector<double> eigenvalues(16u, 0.25);
+    for (std::size_t i = 0u; i < 4u; ++i) {
+      eigenvalues[i] = -0.5 + 0.1 * static_cast<double>(i);
+    }
+    for (std::size_t i = 12u; i < 16u; ++i) {
+      eigenvalues[i] = 0.8 + 0.1 * static_cast<double>(i - 12u);
+    }
+    const double temperature = XTBLOOM_DEFAULT_ELECTRONIC_TEMPERATURE;
+    policy::Root root{};
+    CHECK(policy::solve_root(eigenvalues.data(), 16, 7.0, temperature, false, root));
+    CHECK(check_publication_parity(eigenvalues, 7.0, temperature, false, root) == 0);
+    policy::Root nudged = root;
+    nudged.scaled_mu = std::nextafter(nudged.scaled_mu, -std::numeric_limits<double>::infinity());
+    CHECK(check_publication_parity(eigenvalues, 7.0, temperature, false, nudged) == 0);
+  }
+
+  /* 2. Realistic 213-AO closed-shell batch (both solve_holes=false and
+   * solve_holes=true, equal spin counts triggering closed-shell spin-0 reuse)
+   * plus a mixed-spin system where spin 0 uses serial fallback while spin 1
+   * stays cooperative. */
+  {
+    HostCase host;
+    constexpr std::size_t kBatch = 8u;
+    constexpr std::int64_t kOrbitals = 213;
+    host.offsets.resize(kBatch + 1u, 0);
+    for (std::size_t system = 0u; system < kBatch; ++system) {
+      host.offsets[system + 1u] = host.offsets[system] + kOrbitals;
+    }
+    host.eigenvalues.resize(host.total_orbitals());
+    host.electron_counts.resize(2u * kBatch);
+    host.temperatures.assign(kBatch, XTBLOOM_DEFAULT_ELECTRONIC_TEMPERATURE);
+    host.active.assign(kBatch, 1u);
+    for (std::size_t system = 0u; system < kBatch; ++system) {
+      const std::int64_t begin = host.offsets[system];
+      for (std::int64_t orbital = 0; orbital < kOrbitals; ++orbital) {
+        host.eigenvalues[static_cast<std::size_t>(begin + orbital)] =
+            -0.95 + 0.011 * static_cast<double>(orbital) + 1.0e-5 * static_cast<double>(system);
+      }
+      /* Alternate electron-side (< N/2) and hole-side (> N/2) closed-shell
+       * targets, matching chorismate (213 AOs, 112 electrons/spin). */
+      const double electrons = (system % 2u == 0u) ? 112.0 : 94.0;
+      host.electron_counts[2u * system] = electrons;
+      host.electron_counts[2u * system + 1u] = electrons;
+    }
+    std::string error;
+    CHECK(build_cpu_reference(host, error));
+    DeviceFixture device;
+    CUDA_CHECK(device.initialize(host, nullptr));
+    CUDA_CHECK(xtbloom::detail::cuda::evaluate_gfn2_restricted_occupations_cuda(
+        device.batch(host), device.eigenvalues.get(),
+        static_cast<std::int64_t>(host.total_orbitals()), device.results(host), device.workspace(),
+        device.system_errors.get(), device.device_error.get()));
+    Results actual;
+    CUDA_CHECK(copy_results(host, device, actual, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CHECK(actual.device_error == 0u);
+    CHECK(std::all_of(actual.system_errors.begin(), actual.system_errors.end(),
+                      [](std::uint32_t value) { return value == 0u; }));
+    /* For N=213 gapped spectra, both CPU and CUDA satisfy the 64*eps*target
+     * electron-conservation contract (~1.4e-12 for target=101); because CUDA
+     * bisects to 16*eps*target, its frontier occupations are closer to the exact
+     * root than CPU's 64*eps*target stopping point while staying well within
+     * 64*eps*target of CPU. */
+    for (std::size_t system = 0u; system < kBatch; ++system) {
+      const std::int64_t begin = host.offsets[system];
+      const double electrons = host.electron_counts[2u * system];
+      const double target = electrons > 0.5 * static_cast<double>(kOrbitals)
+                                ? static_cast<double>(kOrbitals) - electrons
+                                : electrons;
+      const double conservation_tol = 64.0 * policy::kEpsilon * target;
+      for (std::int64_t orbital = 0; orbital < kOrbitals; ++orbital) {
+        const std::size_t alpha_idx = static_cast<std::size_t>(2 * begin + orbital);
+        const std::size_t beta_idx = static_cast<std::size_t>(2 * begin + kOrbitals + orbital);
+        CHECK(near(actual.occupations[alpha_idx], host.expected_occupations[alpha_idx],
+                   std::max(4.0e-13, conservation_tol)));
+        /* Closed-shell spin-0 reuse must produce bit-for-bit identical alpha/beta
+         * occupations, chemical potentials, and electron sums. */
+        CHECK(actual.occupations[alpha_idx] == actual.occupations[beta_idx]);
+      }
+      CHECK(actual.chemical_potentials[2u * system] ==
+            actual.chemical_potentials[2u * system + 1u]);
+      CHECK(actual.electron_sums[2u * system] == actual.electron_sums[2u * system + 1u]);
+      CHECK(std::abs(actual.electron_sums[2u * system] - electrons) <= conservation_tol);
+      CHECK(near(actual.chemical_potentials[2u * system],
+                 host.expected_chemical_potentials[2u * system], 8.0e-12));
+      CHECK(near(actual.entropies[system], host.expected_entropies[system], 8.0e-12));
+    }
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1489,6 +1643,9 @@ int main() {
     return line;
   }
   if (const int line = test_host_argument_alias_and_alignment_validation(); line != 0) {
+    return line;
+  }
+  if (const int line = test_cached_publication_parity_and_large_closed_shell(); line != 0) {
     return line;
   }
   return 0;

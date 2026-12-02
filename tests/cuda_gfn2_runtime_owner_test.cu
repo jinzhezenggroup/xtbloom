@@ -2947,6 +2947,69 @@ int test_lazy_request_graph_selection_and_faults(cudaStream_t stream, std::int32
     CUDA_CHECK(cudaStreamSynchronize(stream));
     CHECK(submit(cache, batch_a.descriptor, XTBLOOM_STATUS_SUCCESS, true) == 0);
   }
+
+  /* Topology-only plan preparation must defer asynchronous request-graph
+   * instantiation until the first asynchronous enqueue, so synchronous plan
+   * callers never pay graph-build time or memory. */
+  {
+    reset_gfn2_cuda_execution_test_state();
+    auto plan_cache =
+        std::make_shared<Gfn2CudaExecutionCache>(device_id, reinterpret_cast<void*>(stream));
+    CHECK(plan_cache->prepare_topology_only(batch_a.descriptor, options, error) ==
+          XTBLOOM_STATUS_SUCCESS);
+    Gfn2CudaExecutionTestStats plan_stats = gfn2_cuda_execution_test_stats();
+    CHECK(plan_stats.request_graph_build_attempts == 0u);
+    CHECK(plan_stats.request_graph_build_successes == 0u);
+
+    std::vector<double> sync_energies(1u, 0.0);
+    std::vector<std::int32_t> sync_iterations(1u, 0);
+    std::vector<std::uint8_t> sync_converged(1u, 0u);
+    std::vector<xtbloom_status_t> sync_statuses(1u, XTBLOOM_STATUS_INTERNAL_ERROR);
+    xtbloom_batch_result_t sync_result{};
+    CHECK(xtbloom_batch_result_init(&sync_result, sizeof(sync_result)) == XTBLOOM_STATUS_SUCCESS);
+    sync_result.energies = mutable_host_buffer(sync_energies);
+    sync_result.scc_iterations = mutable_host_buffer(sync_iterations);
+    sync_result.scc_converged = mutable_host_buffer(sync_converged);
+    sync_result.per_system_status = mutable_host_buffer(sync_statuses);
+    CHECK(execute_restricted_gfn2_cuda_plan(*plan_cache, batch_a.descriptor, options, sync_result,
+                                            error) == XTBLOOM_STATUS_SUCCESS);
+    CHECK(std::isfinite(sync_energies[0]));
+    CHECK(sync_converged[0] == 1u);
+    CHECK(sync_statuses[0] == XTBLOOM_STATUS_SUCCESS);
+    plan_stats = gfn2_cuda_execution_test_stats();
+    CHECK(plan_stats.request_graph_build_attempts == 0u);
+    CHECK(plan_stats.request_graph_build_successes == 0u);
+
+    for (int call = 0; call < 2; ++call) {
+      std::vector<double> async_energies(1u, 0.0);
+      std::vector<std::int32_t> async_iterations(1u, 0);
+      std::vector<std::uint8_t> async_converged(1u, 0u);
+      std::vector<xtbloom_status_t> async_statuses(1u, XTBLOOM_STATUS_INTERNAL_ERROR);
+      xtbloom_batch_result_t async_result{};
+      CHECK(xtbloom_batch_result_init(&async_result, sizeof(async_result)) ==
+            XTBLOOM_STATUS_SUCCESS);
+      async_result.energies = mutable_host_buffer(async_energies);
+      async_result.scc_iterations = mutable_host_buffer(async_iterations);
+      async_result.scc_converged = mutable_host_buffer(async_converged);
+      async_result.per_system_status = mutable_host_buffer(async_statuses);
+      RequestSubmission submission;
+      CHECK(enqueue_restricted_gfn2_cuda_plan(plan_cache, batch_a.descriptor, options, async_result,
+                                              submission, error) == XTBLOOM_STATUS_SUCCESS);
+      CHECK(!submission.completed_inline);
+      CHECK(submission.pending != nullptr);
+      RequestCompletionResult completion;
+      CHECK(submission.pending->probe(true, completion) == XTBLOOM_STATUS_SUCCESS);
+      CHECK(completion.complete);
+      CHECK(completion.completion_status == XTBLOOM_STATUS_SUCCESS);
+      submission.pending->settle_noexcept();
+      CHECK(std::isfinite(async_energies[0]));
+      CHECK(async_converged[0] == 1u);
+      CHECK(async_statuses[0] == XTBLOOM_STATUS_SUCCESS);
+      plan_stats = gfn2_cuda_execution_test_stats();
+      CHECK(plan_stats.request_graph_build_attempts == 1u);
+      CHECK(plan_stats.request_graph_build_successes == 1u);
+    }
+  }
   reset_gfn2_cuda_execution_test_state();
   return 0;
 }
