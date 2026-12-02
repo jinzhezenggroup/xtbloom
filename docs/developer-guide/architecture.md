@@ -288,6 +288,11 @@ and CPU output staging). CUDA accounting measures every prepared numerical, resu
 setup-owner, model-plan, and mixed-memory topology staging allocation instead of reconstructing
 their layouts at the public boundary. Opaque provider and Graph bookkeeping remains outside caller
 workspace totals.
+
+CUDA GFN2 plan creation does not build the asynchronous request Graph. Synchronous
+`xtbloom_plan_compute` uses the device-resident early-stop SCC loop without building that Graph.
+The first `xtbloom_plan_enqueue` that needs the request Graph builds it before admission returns;
+subsequent compatible enqueues reuse it.
 A plan is bound to its creating context, must be destroyed before that
 context, and a batch whose immutable topology differs from the plan fails with
 `XTBLOOM_STATUS_INVALID_ARGUMENT` before any caller output is modified, giving the corruption gate
