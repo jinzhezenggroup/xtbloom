@@ -2948,9 +2948,11 @@ int test_lazy_request_graph_selection_and_faults(cudaStream_t stream, std::int32
     CHECK(submit(cache, batch_a.descriptor, XTBLOOM_STATUS_SUCCESS, true) == 0);
   }
 
-  /* Topology-only plan preparation must defer asynchronous request-graph
-   * instantiation until the first asynchronous enqueue, so synchronous plan
-   * callers never pay graph-build time or memory. */
+  /* Topology-only plan preparation (xtbloom_plan_create) must eagerly
+   * instantiate and upload the asynchronous request graph once at setup so
+   * xtbloom_plan_compute_enqueue never invokes cuGraphInstantiateWithFlags or
+   * cudaGraphUpload behind a blocked or host-callback-gated CUDA stream, and
+   * later sync/async plan calls reuse it without rebuilding. */
   {
     reset_gfn2_cuda_execution_test_state();
     auto plan_cache =
@@ -2958,8 +2960,8 @@ int test_lazy_request_graph_selection_and_faults(cudaStream_t stream, std::int32
     CHECK(plan_cache->prepare_topology_only(batch_a.descriptor, options, error) ==
           XTBLOOM_STATUS_SUCCESS);
     Gfn2CudaExecutionTestStats plan_stats = gfn2_cuda_execution_test_stats();
-    CHECK(plan_stats.request_graph_build_attempts == 0u);
-    CHECK(plan_stats.request_graph_build_successes == 0u);
+    CHECK(plan_stats.request_graph_build_attempts == 1u);
+    CHECK(plan_stats.request_graph_build_successes == 1u);
 
     std::vector<double> sync_energies(1u, 0.0);
     std::vector<std::int32_t> sync_iterations(1u, 0);
@@ -2977,8 +2979,8 @@ int test_lazy_request_graph_selection_and_faults(cudaStream_t stream, std::int32
     CHECK(sync_converged[0] == 1u);
     CHECK(sync_statuses[0] == XTBLOOM_STATUS_SUCCESS);
     plan_stats = gfn2_cuda_execution_test_stats();
-    CHECK(plan_stats.request_graph_build_attempts == 0u);
-    CHECK(plan_stats.request_graph_build_successes == 0u);
+    CHECK(plan_stats.request_graph_build_attempts == 1u);
+    CHECK(plan_stats.request_graph_build_successes == 1u);
 
     for (int call = 0; call < 2; ++call) {
       std::vector<double> async_energies(1u, 0.0);

@@ -174,17 +174,17 @@ the numbers.
 | CUDA-device and mixed descriptors | Low-level C ABI |
 | Explicit point charges in SCC and point-charge forces | GFN1 and GFN2 |
 | Caller-supplied periodic charge response | GFN1 and GFN2; separate from the native-cell ABI |
-| Native-cell descriptors | ABI-v4 validates `NONE`/`XYZ`; periodic execution returns `NOT_IMPLEMENTED` |
+| Native-cell descriptors (`NONE`/`XYZ`) and strain derivatives | GFN2 CPU and CUDA (`XYZ`); GFN1 and partial-axis masks return `NOT_IMPLEMENTED` |
 | Uniform electric field and molecular dipoles | GFN2 CPU and CUDA; not published for GFN1 |
 | ASE and dpdata integrations | GFN1 and GFN2 |
 | Direct Python and dpdata geometry optimization | Higher-level GFN1 CPU and GFN2 CPU/CUDA adapters |
-| ASE-driven molecular dynamics | Supported for molecular systems through ASE integrators; no native xTBloom MD driver |
+| ASE-driven molecular dynamics | Supported through ASE integrators (molecular GFN1/GFN2 and 3D-periodic `XYZ` GFN2); no native xTBloom MD driver |
 | Numerical QM Cartesian Hessian | Python `Calculator` and `BatchCalculator`; [batched analytic-force differences](docs/user-guide/python.md#numerical-cartesian-hessians) |
 | Array API/DLPack | GFN1 and GFN2 |
 | PyTorch autograd | GFN1 and GFN2; positions gradient `dE/dR = -F` only |
 | Vibrational analysis | Python mass weighting, rigid-mode projection, frequencies, and normal modes from numerical Hessians; [guide](docs/user-guide/vibrations.md) |
 | Browser single points, SMILES-to-3D, and demo optimization | Experimental client-side GFN1/GFN2 CPU/WASM adapter; GFN2 is the default |
-| ROCm, solvation, native optimization/MD drivers, analytic/C-ABI Hessians, periodic GFN1/GFN2 execution | Not implemented |
+| ROCm, solvation, native optimization/MD drivers, analytic/C-ABI Hessians, periodic GFN1 execution | Not implemented |
 
 Reserved ABI values are not reported as supported features. At finite
 electronic temperature, the reported variational energy is the electronic

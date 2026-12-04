@@ -1980,9 +1980,12 @@ int test_native_periodic_cuda_bridge(std::int32_t device, xtbloom_context_t* cpu
   CHECK(xtbloom_request_wait(plan_request.get(), &plan_async_info) == XTBLOOM_STATUS_SUCCESS);
   CHECK(plan_async_info.state == XTBLOOM_REQUEST_COMPLETE);
   CHECK(plan_async_info.completion_status == XTBLOOM_STATUS_SUCCESS);
+  CHECK(plan_async_info.result_flags == 0u);
   MaterializedResult plan_async_actual;
   CUDA_CHECK(plan_async_result.materialize(plan_async_actual));
+  plan_async_actual.flags = plan_async_info.result_flags;
   CHECK(compare_result(plan_async_result, plan_async_actual, reference, options) == 0);
+  CHECK(plan_async_result.descriptor.flags == kResultFlagsCanary);
 
   /* Plan-owned CUDA caches are intentionally independent from the context
    * convenience cache.  Re-seed the context cache with the same property
@@ -2062,7 +2065,9 @@ int test_native_periodic_cuda_bridge(std::int32_t device, xtbloom_context_t* cpu
   CHECK(async_info.result_flags == 0u);
   MaterializedResult async_actual;
   CUDA_CHECK(async_result.materialize(async_actual));
+  async_actual.flags = async_info.result_flags;
   CHECK(compare_result(async_result, async_actual, async_reference, options) == 0);
+  CHECK(async_result.descriptor.flags == kResultFlagsCanary);
 
   /* Device and mixed result destinations exercise the bridge's final
    * host-to-device publication as well as the host-only route. */
@@ -2088,7 +2093,9 @@ int test_native_periodic_cuda_bridge(std::int32_t device, xtbloom_context_t* cpu
     CHECK(layout_info.completion_status == XTBLOOM_STATUS_SUCCESS);
     MaterializedResult layout_actual;
     CUDA_CHECK(layout_result.materialize(layout_actual));
+    layout_actual.flags = layout_info.result_flags;
     CHECK(compare_result(layout_result, layout_actual, async_reference, options) == 0);
+    CHECK(layout_result.descriptor.flags == kResultFlagsCanary);
   }
 
   /* Asynchronous publication must carry the same suffix flag as the
@@ -2110,7 +2117,70 @@ int test_native_periodic_cuda_bridge(std::int32_t device, xtbloom_context_t* cpu
   CHECK(xtbloom_request_wait(strain_request.get(), &strain_info) == XTBLOOM_STATUS_SUCCESS);
   CHECK(strain_info.completion_status == XTBLOOM_STATUS_SUCCESS);
   CHECK((strain_info.result_flags & XTBLOOM_RESULT_STRAIN_DERIVATIVES) != 0u);
-  CHECK((async_strain_result.descriptor.flags & XTBLOOM_RESULT_STRAIN_DERIVATIVES) != 0u);
+  CHECK(async_strain_result.descriptor.flags == kResultFlagsCanary);
+
+  /* Caller-owned HOST input buffers and descriptor structs may be mutated or
+   * destroyed immediately after enqueue returns, and nonblocking query probes
+   * must not stall or mutate const result descriptors.  Compute the strain
+   * reference on the post-displacement geometry currently held in `batch`. */
+  bind_inputs(batch, nullptr, InputLayout::kHost);
+  batch.descriptor.cell_matrices = host_input(cells);
+  batch.descriptor.periodic_axes = host_input(axes);
+  MaterializedResult ephemeral_strain_reference;
+  g_scenario = "native-periodic-bridge/CPU-reference-ephemeral-strain";
+  CHECK(run_cpu_reference(cpu_context, batch, strain_options, ephemeral_strain_reference) == 0);
+  g_scenario = "native-periodic-bridge/async-host-snapshot-and-const-result";
+  ResultOwner ephemeral_strain_result;
+  CUDA_CHECK(ephemeral_strain_result.bind(batch, ResultLayout::kHost, strain_options.flags));
+  xtbloom_request_t* raw_ephemeral_request = nullptr;
+  CHECK(xtbloom_request_create(context.get(), &raw_ephemeral_request) == XTBLOOM_STATUS_SUCCESS);
+  RequestHandle ephemeral_request(raw_ephemeral_request);
+  {
+    PublicBatch ephemeral_batch = batch;
+    std::vector<double> ephemeral_cells = cells;
+    std::vector<std::int32_t> ephemeral_axes = axes;
+    bind_inputs(ephemeral_batch, nullptr, InputLayout::kHost);
+    ephemeral_batch.descriptor.cell_matrices = host_input(ephemeral_cells);
+    ephemeral_batch.descriptor.periodic_axes = host_input(ephemeral_axes);
+    const xtbloom_compute_options_t ephemeral_options = strain_options;
+    const xtbloom_batch_result_t ephemeral_result_descriptor = ephemeral_strain_result.descriptor;
+    CHECK(xtbloom_compute_enqueue(context.get(), &ephemeral_batch.descriptor, &ephemeral_options,
+                                  &ephemeral_result_descriptor,
+                                  ephemeral_request.get()) == XTBLOOM_STATUS_SUCCESS);
+    CHECK(ephemeral_result_descriptor.flags == kResultFlagsCanary);
+    std::fill(ephemeral_batch.positions.begin(), ephemeral_batch.positions.end(),
+              std::numeric_limits<double>::quiet_NaN());
+    std::fill(ephemeral_cells.begin(), ephemeral_cells.end(),
+              std::numeric_limits<double>::quiet_NaN());
+    std::fill(ephemeral_axes.begin(), ephemeral_axes.end(), -99);
+    std::fill(ephemeral_batch.atom_offsets.begin(), ephemeral_batch.atom_offsets.end(), -1);
+    std::fill(ephemeral_batch.atomic_numbers.begin(), ephemeral_batch.atomic_numbers.end(), -1);
+  }
+  for (;;) {
+    xtbloom_request_info_t probe_info{};
+    CHECK(xtbloom_request_info_init(&probe_info, sizeof(probe_info)) == XTBLOOM_STATUS_SUCCESS);
+    CHECK(xtbloom_request_query(ephemeral_request.get(), &probe_info) == XTBLOOM_STATUS_SUCCESS);
+    if (probe_info.state == XTBLOOM_REQUEST_COMPLETE) {
+      CHECK(probe_info.completion_status == XTBLOOM_STATUS_SUCCESS);
+      CHECK((probe_info.result_flags & XTBLOOM_RESULT_STRAIN_DERIVATIVES) != 0u);
+      break;
+    }
+    CHECK(probe_info.state == XTBLOOM_REQUEST_PENDING);
+    std::this_thread::yield();
+  }
+  xtbloom_request_info_t ephemeral_info{};
+  CHECK(xtbloom_request_info_init(&ephemeral_info, sizeof(ephemeral_info)) ==
+        XTBLOOM_STATUS_SUCCESS);
+  CHECK(xtbloom_request_wait(ephemeral_request.get(), &ephemeral_info) == XTBLOOM_STATUS_SUCCESS);
+  CHECK(ephemeral_info.state == XTBLOOM_REQUEST_COMPLETE);
+  CHECK(ephemeral_info.completion_status == XTBLOOM_STATUS_SUCCESS);
+  CHECK((ephemeral_info.result_flags & XTBLOOM_RESULT_STRAIN_DERIVATIVES) != 0u);
+  CHECK(ephemeral_strain_result.descriptor.flags == kResultFlagsCanary);
+  MaterializedResult ephemeral_actual;
+  CUDA_CHECK(ephemeral_strain_result.materialize(ephemeral_actual));
+  ephemeral_actual.flags = ephemeral_info.result_flags;
+  CHECK(compare_result(ephemeral_strain_result, ephemeral_actual, ephemeral_strain_reference,
+                       strain_options) == 0);
   return 0;
 }
 

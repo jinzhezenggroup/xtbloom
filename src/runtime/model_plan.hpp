@@ -12,16 +12,17 @@
 
 namespace xtbloom::detail {
 
-class Gfn2Plan;
 struct Context;
 struct RequestSubmission;
 
 /*
  * Model-dispatched public fixed-topology plan.
  *
- * The wrapper resolves the model route before constructing any model-specific
- * cache. Every later operation switches on that retained route, so enabling a
- * registry entry cannot silently reinterpret GFN1 topology as a GFN2 plan.
+ * Binds immutable topology (atom/point/response offsets, atomic numbers,
+ * charges, spin channels, and ABI-v4 native-lattice geometry/masks) plus the
+ * compute policy for either CPU or CUDA without redundant wrapper layers.
+ * CPU plans share their creating context's CpuWorkerPool while keeping
+ * per-plan execution caches and WARM checkpoints isolated.
  */
 class ModelPlan {
  public:
@@ -46,9 +47,8 @@ class ModelPlan {
   [[nodiscard]] Context* context() const noexcept;
 
  private:
-  ModelBackendRoute route_ = ModelBackendRoute::kUnavailable;
-  Context* context_ = nullptr;
-  std::unique_ptr<Gfn2Plan> gfn2_;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace xtbloom::detail

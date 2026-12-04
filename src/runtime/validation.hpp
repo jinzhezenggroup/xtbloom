@@ -116,10 +116,11 @@ struct DescriptorValidationResult {
     const xtbloom_batch_t& batch);
 
 /*
- * Return SUCCESS for an absent suffix or an explicitly molecular V4 image
- * (all masks NONE with zero cells).  Any released XYZ item is currently
- * refused atomically because native periodic execution is not connected.
- * Call only after validate_host_lattice_semantics() has succeeded.
+ * Return SUCCESS for an absent suffix, an explicitly molecular V4 image
+ * (all masks NONE with zero cells), or a released GFN2 XYZ request without
+ * incompatible interaction attachments. GFN1 native XYZ items are refused
+ * with NOT_IMPLEMENTED. Call only after validate_host_lattice_semantics()
+ * has succeeded.
  */
 [[nodiscard]] DescriptorValidationResult validate_host_lattice_execution_availability(
     const xtbloom_batch_t& batch, xtbloom_model_t model);

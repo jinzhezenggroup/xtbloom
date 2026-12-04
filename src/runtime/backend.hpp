@@ -15,6 +15,7 @@
 
 namespace xtbloom::detail {
 
+class CpuWorkerPool;
 class Gfn1CpuExecutionCache;
 class Gfn2CpuExecutionCache;
 class Gfn2CudaExecutionCache;
@@ -41,15 +42,16 @@ struct Context {
    * state transitions. Plan create/compute uses this same lock. */
   std::mutex cpu_transaction_mutex;
 
+  /* Shared context-level worker pool declared before model caches so
+   * persistent background threads outlive cache destructors and run their
+   * deduplicated provider TLS cleanup last on context teardown. */
+  std::shared_ptr<CpuWorkerPool> cpu_worker_pool;
+
   /* Lazily constructed on the first GFN2 call while cpu_transaction_mutex is
-   * held. This preserves one context-owned fixed worker pool for GFN2 without
-   * making GFN1-only contexts reserve an unused second pool. shared_ptr keeps
-   * the implementation type incomplete at this opaque lifetime boundary. */
+   * held. Shares cpu_worker_pool with GFN1 and fixed CPU plans. */
   std::shared_ptr<Gfn2CpuExecutionCache> gfn2_cpu_execution_cache;
 
-  /* Lazily constructed on first GFN1 use. GFN1 owns distinct topology,
-   * WARM state, worker threads, and provider TLS cleanup, but existing GFN2
-   * callers pay none of those resources unless they actually select GFN1. */
+  /* Lazily constructed on first GFN1 use while sharing cpu_worker_pool. */
   std::shared_ptr<Gfn1CpuExecutionCache> gfn1_cpu_execution_cache;
 
   /*
@@ -66,6 +68,8 @@ struct Context {
    * trampoline as its opaque pointer. */
   xtbloom_external_energy_callback_t external_energy_callback = nullptr;
   void* external_energy_opaque = nullptr;
+  gfn2::ExternalEnergyCallback cpu_external_energy_trampoline = nullptr;
+  void* cpu_external_energy_trampoline_opaque = nullptr;
 };
 
 xtbloom_status_t create_context(const xtbloom_context_options_t& options, Context*& context,
@@ -74,6 +78,7 @@ xtbloom_status_t create_context(const xtbloom_context_options_t& options, Contex
 /* Call only while holding context.cpu_transaction_mutex. These helpers make
  * first-use cache initialization part of the same transaction as validation,
  * execution, and publication. */
+xtbloom_status_t ensure_cpu_worker_pool(Context& context, std::string& error);
 xtbloom_status_t ensure_gfn1_cpu_execution_cache(Context& context, std::string& error);
 xtbloom_status_t ensure_gfn2_cpu_execution_cache(Context& context, std::string& error);
 

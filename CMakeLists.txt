@@ -1357,7 +1357,6 @@ add_library(xtbloom
   src/api.cpp
   src/runtime/backend.cpp
   src/runtime/gfn2_cpu_execution.cpp
-  src/runtime/gfn2_plan.cpp
   src/runtime/model_plan.cpp
   src/runtime/model_registry.cpp
   src/runtime/request.cpp
@@ -2255,7 +2254,6 @@ if(XTBLOOM_BUILD_TESTS)
       src/api.cpp
       src/runtime/backend.cpp
       src/runtime/gfn2_cpu_execution.cpp
-      src/runtime/gfn2_plan.cpp
       src/runtime/model_plan.cpp
       src/runtime/model_registry.cpp
       src/runtime/request.cpp
@@ -2299,7 +2297,6 @@ if(XTBLOOM_BUILD_TESTS)
       src/api.cpp
       src/runtime/backend.cpp
       src/runtime/gfn2_cpu_execution.cpp
-      src/runtime/gfn2_plan.cpp
       src/runtime/model_plan.cpp
       src/runtime/model_registry.cpp
       src/runtime/request.cpp

@@ -23,12 +23,15 @@ remain molecular, and a V4 image whose masks are all `NONE` is also molecular.
 `XYZ` cells are validated for finite, right-handed, nonsingular geometry. CPU
 GFN2 executes the complete released periodic path, including Cartesian forces;
 when the ABI-v3 result suffix requests it, it also publishes nine row-major
-`dE/d(strain)` values per system in Hartree. CUDA GFN2 native-cell requests use
-the validated CPU periodic evaluator through a worker bridge for both
-synchronous and asynchronous public calls; CUDA-native Ewald/multipole kernels
-and device parity evidence remain outstanding. GFN1 native-cell execution is
-still refused. This native-cell suffix is separate from the caller-owned
-`b + A*q` response operator described below.
+`dE/d(strain)` values per system in Hartree. On CUDA GFN2, synchronous native-cell
+requests without `XTBLOOM_COMPUTE_STRAIN_DERIVATIVES` execute the native CUDA
+short-range, Ewald, and multipole periodic kernels on device, while synchronous
+strain-derivative requests and asynchronous `enqueue` periodic requests route
+through the validated CPU periodic evaluator bridge while keeping host-input
+snapshots, `const` result descriptors, and cross-route `WARM` invalidation
+coherent. GFN1 native-cell execution is still refused with `NOT_IMPLEMENTED`.
+This native-cell suffix is separate from the caller-owned `b + A*q` response
+operator described below.
 
 Point-charge embedding uses a caller-provided per-site screening gamma so the softened short-range
 Coulomb form is unambiguous. Optional per-atom potential shifts `b` and symmetric charge-response
@@ -300,10 +303,11 @@ setup-owner, model-plan, and mixed-memory topology staging allocation instead of
 their layouts at the public boundary. Opaque provider and Graph bookkeeping remains outside caller
 workspace totals.
 
-CUDA GFN2 plan creation does not build the asynchronous request Graph. Synchronous
-`xtbloom_plan_compute` uses the device-resident early-stop SCC loop without building that Graph.
-The first `xtbloom_plan_enqueue` that needs the request Graph builds it before admission returns;
-subsequent compatible enqueues reuse it.
+CUDA GFN2 plan creation (`xtbloom_plan_create`) eagerly instantiates and uploads the conditional
+asynchronous request Graph on a private setup stream so `xtbloom_plan_compute_enqueue` never
+invokes `cuGraphInstantiateWithFlags` or `cudaGraphUpload` behind a blocked or host-callback-gated
+CUDA stream. Context-scoped `xtbloom_compute` still defers that request Graph until the first
+`xtbloom_compute_enqueue` call.
 A plan is bound to its creating context, must be destroyed before that
 context, and a batch whose immutable topology differs from the plan fails with
 `XTBLOOM_STATUS_INVALID_ARGUMENT` before any caller output is modified, giving the corruption gate

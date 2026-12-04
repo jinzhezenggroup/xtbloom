@@ -111,6 +111,8 @@ class CpuLinearAlgebraBackend {
    * before pthread teardown so oneMKL never leaves cleanup to glibc TSD
    * destruction after the worker has returned. */
   void release_thread_resources() const noexcept;
+  [[nodiscard]] bool has_thread_cleanup() const noexcept;
+  [[nodiscard]] bool same_thread_cleanup(const CpuLinearAlgebraBackend& other) const noexcept;
 
  private:
   enum class Origin : std::uint8_t {

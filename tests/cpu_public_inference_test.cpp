@@ -3235,6 +3235,175 @@ int test_adaptive_precision_matches_fp64_and_keeps_warm_fp64() {
   return 0;
 }
 
+struct ConstantExternalEnergyShift {
+  double shift = 0.0125;
+  std::atomic<unsigned> energy_calls{0u};
+};
+
+xtbloom_status_t add_constant_external_energy(
+    void* opaque, int64_t, xtbloom_external_energy_phase_t phase, int32_t, int64_t, int64_t,
+    const int32_t*, int64_t, const double*, int64_t, const int64_t*, int64_t, int64_t, int64_t,
+    const int64_t*, int64_t, const int64_t*, int64_t, const uint8_t*, int64_t, const uint8_t*,
+    int64_t, int64_t, int64_t, double, int32_t, const double*, int64_t, const double*, int64_t,
+    const double*, int64_t, int64_t, int64_t, const int64_t*, int64_t, const int64_t*, int64_t,
+    const uint8_t*, int64_t, const double*, int64_t, const double*, int64_t, double*, int64_t,
+    double*, int64_t, double* energy) {
+  auto* state = static_cast<ConstantExternalEnergyShift*>(opaque);
+  if (phase == XTBLOOM_EXTERNAL_ENERGY_PHASE_ENERGY && energy != nullptr && state != nullptr) {
+    *energy = state->shift;
+    state->energy_calls.fetch_add(1u, std::memory_order_relaxed);
+  }
+  return XTBLOOM_STATUS_SUCCESS;
+}
+
+int test_cpu_plan_lattice_identity_and_external_energy_contracts() {
+  const std::uint32_t flags =
+      XTBLOOM_COMPUTE_ENERGY | XTBLOOM_COMPUTE_FORCES | XTBLOOM_COMPUTE_ATOMIC_CHARGES;
+  ContextHandle context = make_cpu_context(2);
+  CHECK(context != nullptr);
+
+  /* 1. Native XYZ periodic CPU plan enforces fixed cell_matrices and periodic_axes. */
+  PublicBatch periodic = make_h2_he_batch();
+  std::vector<double> cells{
+      9.0, 0.0, 0.0, 0.0, 9.5, 0.0, 0.0, 0.0, 10.0, 8.5, 0.0, 0.0, 0.0, 8.5, 0.0, 0.0, 0.0, 8.5,
+  };
+  std::vector<std::int32_t> axes{XTBLOOM_PERIODIC_AXES_XYZ, XTBLOOM_PERIODIC_AXES_XYZ};
+  periodic.bind(flags);
+  periodic.batch.struct_size = XTBLOOM_BATCH_V4_SIZE;
+  periodic.batch.cell_matrices = input_buffer(cells);
+  periodic.batch.periodic_axes = input_buffer(axes);
+
+  PublicBatch periodic_ref = make_h2_he_batch();
+  periodic_ref.bind(flags);
+  periodic_ref.batch.struct_size = XTBLOOM_BATCH_V4_SIZE;
+  periodic_ref.batch.cell_matrices = input_buffer(cells);
+  periodic_ref.batch.periodic_axes = input_buffer(axes);
+  CHECK(xtbloom_compute(context.get(), &periodic_ref.batch, &periodic_ref.options,
+                        &periodic_ref.result) == XTBLOOM_STATUS_SUCCESS);
+
+  xtbloom_plan_t* raw_periodic_plan = nullptr;
+  CHECK(xtbloom_plan_create(context.get(), &periodic.batch, &periodic.options,
+                            &raw_periodic_plan) == XTBLOOM_STATUS_SUCCESS);
+  std::unique_ptr<xtbloom_plan_t, decltype(&xtbloom_plan_destroy)> periodic_plan(
+      raw_periodic_plan, &xtbloom_plan_destroy);
+
+  CHECK(xtbloom_plan_compute(periodic_plan.get(), &periodic.batch, &periodic.options,
+                             &periodic.result) == XTBLOOM_STATUS_SUCCESS);
+  CHECK(periodic.energies == periodic_ref.energies);
+  CHECK(periodic.forces == periodic_ref.forces);
+
+  /* Mutating cell_matrices must fail with INVALID_ARGUMENT before reallocating
+   * per-system plans or touching caller outputs. */
+  std::vector<double> perturbed_cells = cells;
+  perturbed_cells[0] += 0.25;
+  PublicBatch cell_mismatch = make_h2_he_batch();
+  cell_mismatch.bind(flags);
+  cell_mismatch.batch.struct_size = XTBLOOM_BATCH_V4_SIZE;
+  cell_mismatch.batch.cell_matrices = input_buffer(perturbed_cells);
+  cell_mismatch.batch.periodic_axes = input_buffer(axes);
+  const PublicOutputImage before_cell_mismatch(cell_mismatch);
+  CHECK(xtbloom_plan_compute(periodic_plan.get(), &cell_mismatch.batch, &cell_mismatch.options,
+                             &cell_mismatch.result) == XTBLOOM_STATUS_INVALID_ARGUMENT);
+  CHECK(before_cell_mismatch.matches(cell_mismatch));
+
+  /* Switching a periodic plan call to molecular NONE axes or omitting V4 must also fail. */
+  std::vector<double> zero_cells(18u, 0.0);
+  std::vector<std::int32_t> none_axes{XTBLOOM_PERIODIC_AXES_NONE, XTBLOOM_PERIODIC_AXES_NONE};
+  cell_mismatch.batch.cell_matrices = input_buffer(zero_cells);
+  cell_mismatch.batch.periodic_axes = input_buffer(none_axes);
+  CHECK(xtbloom_plan_compute(periodic_plan.get(), &cell_mismatch.batch, &cell_mismatch.options,
+                             &cell_mismatch.result) == XTBLOOM_STATUS_INVALID_ARGUMENT);
+  CHECK(before_cell_mismatch.matches(cell_mismatch));
+
+  PublicBatch omitted_v4 = make_h2_he_batch();
+  omitted_v4.bind(flags);
+  const PublicOutputImage before_omitted_v4(omitted_v4);
+  CHECK(xtbloom_plan_compute(periodic_plan.get(), &omitted_v4.batch, &omitted_v4.options,
+                             &omitted_v4.result) == XTBLOOM_STATUS_INVALID_ARGUMENT);
+  CHECK(before_omitted_v4.matches(omitted_v4));
+
+  /* 2. Molecular plan accepts explicit all-NONE zero-cell V4 suffix, rejects XYZ suffix. */
+  PublicBatch molecular = make_h2_he_batch();
+  molecular.bind(flags);
+  xtbloom_plan_t* raw_molecular_plan = nullptr;
+  CHECK(xtbloom_plan_create(context.get(), &molecular.batch, &molecular.options,
+                            &raw_molecular_plan) == XTBLOOM_STATUS_SUCCESS);
+  std::unique_ptr<xtbloom_plan_t, decltype(&xtbloom_plan_destroy)> molecular_plan(
+      raw_molecular_plan, &xtbloom_plan_destroy);
+
+  PublicBatch explicit_none = make_h2_he_batch();
+  explicit_none.bind(flags);
+  explicit_none.batch.struct_size = XTBLOOM_BATCH_V4_SIZE;
+  explicit_none.batch.cell_matrices = input_buffer(zero_cells);
+  explicit_none.batch.periodic_axes = input_buffer(none_axes);
+  allocation_test::count.store(0u, std::memory_order_relaxed);
+  allocation_test::enabled.store(true, std::memory_order_release);
+  const xtbloom_status_t explicit_none_status = xtbloom_plan_compute(
+      molecular_plan.get(), &explicit_none.batch, &explicit_none.options, &explicit_none.result);
+  allocation_test::enabled.store(false, std::memory_order_release);
+  CHECK(explicit_none_status == XTBLOOM_STATUS_SUCCESS);
+  CHECK(allocation_test::count.load(std::memory_order_relaxed) == 0u);
+
+  PublicBatch unexpected_xyz = make_h2_he_batch();
+  unexpected_xyz.bind(flags);
+  unexpected_xyz.batch.struct_size = XTBLOOM_BATCH_V4_SIZE;
+  unexpected_xyz.batch.cell_matrices = input_buffer(cells);
+  unexpected_xyz.batch.periodic_axes = input_buffer(axes);
+  const PublicOutputImage before_unexpected_xyz(unexpected_xyz);
+  CHECK(xtbloom_plan_compute(molecular_plan.get(), &unexpected_xyz.batch, &unexpected_xyz.options,
+                             &unexpected_xyz.result) == XTBLOOM_STATUS_INVALID_ARGUMENT);
+  CHECK(before_unexpected_xyz.matches(unexpected_xyz));
+
+  /* 3. CPU external-energy callback is propagated into GFN2 plans, rejected if
+   * mutated after plan creation, and refused with NOT_SUPPORTED for GFN1. */
+  ConstantExternalEnergyShift shift_state;
+  CHECK(xtbloom_context_set_external_energy_callback(context.get(), &add_constant_external_energy,
+                                                     &shift_state) == XTBLOOM_STATUS_SUCCESS);
+
+  PublicBatch gfn1_rejected = make_h2_he_batch();
+  gfn1_rejected.bind(flags);
+  gfn1_rejected.options.model = XTBLOOM_MODEL_GFN1_XTB;
+  const PublicOutputImage before_gfn1(gfn1_rejected);
+  CHECK(xtbloom_compute(context.get(), &gfn1_rejected.batch, &gfn1_rejected.options,
+                        &gfn1_rejected.result) == XTBLOOM_STATUS_NOT_SUPPORTED);
+  CHECK(before_gfn1.matches(gfn1_rejected));
+  xtbloom_plan_t* rejected_gfn1_plan = nullptr;
+  CHECK(xtbloom_plan_create(context.get(), &gfn1_rejected.batch, &gfn1_rejected.options,
+                            &rejected_gfn1_plan) == XTBLOOM_STATUS_NOT_SUPPORTED);
+  CHECK(rejected_gfn1_plan == nullptr);
+
+  PublicBatch direct_cb = make_h2_he_batch();
+  direct_cb.bind(flags);
+  CHECK(xtbloom_compute(context.get(), &direct_cb.batch, &direct_cb.options, &direct_cb.result) ==
+        XTBLOOM_STATUS_SUCCESS);
+  CHECK(shift_state.energy_calls.load(std::memory_order_relaxed) >= 2u);
+
+  PublicBatch plan_cb = make_h2_he_batch();
+  plan_cb.bind(flags);
+  xtbloom_plan_t* raw_cb_plan = nullptr;
+  CHECK(xtbloom_plan_create(context.get(), &plan_cb.batch, &plan_cb.options, &raw_cb_plan) ==
+        XTBLOOM_STATUS_SUCCESS);
+  std::unique_ptr<xtbloom_plan_t, decltype(&xtbloom_plan_destroy)> cb_plan(raw_cb_plan,
+                                                                           &xtbloom_plan_destroy);
+  shift_state.energy_calls.store(0u, std::memory_order_relaxed);
+  CHECK(xtbloom_plan_compute(cb_plan.get(), &plan_cb.batch, &plan_cb.options, &plan_cb.result) ==
+        XTBLOOM_STATUS_SUCCESS);
+  CHECK(shift_state.energy_calls.load(std::memory_order_relaxed) >= 2u);
+  CHECK(plan_cb.energies == direct_cb.energies);
+  CHECK(plan_cb.forces == direct_cb.forces);
+
+  /* Clearing the callback on the context invalidates existing callback-bound plans. */
+  CHECK(xtbloom_context_set_external_energy_callback(context.get(), nullptr, nullptr) ==
+        XTBLOOM_STATUS_SUCCESS);
+  PublicBatch stale_cb = make_h2_he_batch();
+  stale_cb.bind(flags);
+  const PublicOutputImage before_stale_cb(stale_cb);
+  CHECK(xtbloom_plan_compute(cb_plan.get(), &stale_cb.batch, &stale_cb.options, &stale_cb.result) ==
+        XTBLOOM_STATUS_INVALID_ARGUMENT);
+  CHECK(before_stale_cb.matches(stale_cb));
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -3367,6 +3536,9 @@ int main() {
     return EXIT_FAILURE;
   }
   if (const int line = test_adaptive_precision_matches_fp64_and_keeps_warm_fp64(); line != 0) {
+    return EXIT_FAILURE;
+  }
+  if (const int line = test_cpu_plan_lattice_identity_and_external_energy_contracts(); line != 0) {
     return EXIT_FAILURE;
   }
   return 0;

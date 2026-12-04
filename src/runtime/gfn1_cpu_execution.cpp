@@ -4,30 +4,17 @@
 #include "runtime/gfn1_cpu_execution.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
-#include <system_error>
-#include <thread>
 #include <utility>
 #include <vector>
-
-#if defined(__linux__)
-#include <sched.h>
-#endif
-
-#if defined(_WIN32)
-#include <malloc.h>
-#endif
 
 #include "model/gfn1/basis.hpp"
 #include "model/gfn1/d3.hpp"
@@ -44,225 +31,19 @@
 #include "model/gfn1/scc_mixer.hpp"
 #include "model/gfn1/spin.hpp"
 #include "model/gfn1/wavefunction.hpp"
+#include "runtime/cpu_worker_pool.hpp"
 
 namespace xtbloom::detail {
 namespace {
 
 using namespace xtbloom::detail::gfn1;
+using AlignedBuffer = CpuAlignedBuffer;
 
-constexpr std::size_t kHostAlignment = 64u;
 constexpr std::int32_t kDefaultMixerHistory = 8;
 constexpr double kDefaultMixerDamping = 0.4;
-constexpr std::size_t kMaximumAutomaticCpuThreads = 64u;
 constexpr std::uint32_t kSupportedFlags = XTBLOOM_COMPUTE_ENERGY | XTBLOOM_COMPUTE_FORCES |
                                           XTBLOOM_COMPUTE_ATOMIC_CHARGES |
                                           XTBLOOM_COMPUTE_POINT_CHARGE_FORCES;
-
-std::size_t process_cpu_count() noexcept {
-#if defined(__linux__)
-  cpu_set_t affinity;
-  CPU_ZERO(&affinity);
-  if (sched_getaffinity(0, sizeof(affinity), &affinity) == 0) {
-    std::size_t count = 0u;
-    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
-      if (CPU_ISSET(cpu, &affinity)) ++count;
-    }
-    if (count != 0u) return count;
-  }
-#endif
-  const unsigned int hardware = std::thread::hardware_concurrency();
-  return hardware == 0u ? 1u : static_cast<std::size_t>(hardware);
-}
-
-std::size_t resolve_cpu_threads(std::int32_t requested) noexcept {
-  const std::size_t available = process_cpu_count();
-  if (requested == 0) {
-    return std::max<std::size_t>(1u, std::min(available, kMaximumAutomaticCpuThreads));
-  }
-  return std::max<std::size_t>(
-      1u, std::min<std::size_t>(available, static_cast<std::size_t>(requested)));
-}
-
-/* Each model cache owns its worker pool because the provider cleanup callback
- * is tied to that cache's separately loaded backend namespace. Sharing a pool
- * would let the second model overwrite the first model's TLS cleanup owner. */
-class CpuWorkerPool final {
- public:
-  using Task = void (*)(void*, std::size_t) noexcept;
-  using ThreadCleanup = void (*)(void*) noexcept;
-
-  explicit CpuWorkerPool(std::size_t concurrency)
-      : concurrency_(std::max<std::size_t>(1u, concurrency)) {
-    workers_.reserve(concurrency_ - 1u);
-    for (std::size_t worker = 0u; worker + 1u < concurrency_; ++worker) {
-      try {
-        workers_.emplace_back([this] { worker_loop(); });
-      } catch (const std::system_error&) {
-        break;
-      }
-    }
-    concurrency_ = workers_.size() + 1u;
-  }
-
-  ~CpuWorkerPool() { stop_and_join(); }
-  CpuWorkerPool(const CpuWorkerPool&) = delete;
-  CpuWorkerPool& operator=(const CpuWorkerPool&) = delete;
-
-  void parallel_for(std::size_t task_count, void* context, Task task) noexcept {
-    if (task_count == 0u) return;
-    if (workers_.empty() || task_count == 1u) {
-      for (std::size_t index = 0u; index < task_count; ++index) task(context, index);
-      return;
-    }
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      task_ = task;
-      task_context_ = context;
-      task_count_ = task_count;
-      next_task_.store(0u, std::memory_order_relaxed);
-      completed_workers_ = 0u;
-      ++generation_;
-    }
-    work_available_.notify_all();
-    drain_tasks(task, context, task_count);
-    std::unique_lock<std::mutex> lock(mutex_);
-    work_complete_.wait(lock, [this] { return completed_workers_ == workers_.size(); });
-    task_ = nullptr;
-    task_context_ = nullptr;
-    task_count_ = 0u;
-  }
-
-  [[nodiscard]] std::size_t resident_bytes() const noexcept {
-    return workers_.capacity() * sizeof(std::thread);
-  }
-
-  [[nodiscard]] std::size_t concurrency() const noexcept { return concurrency_; }
-
-  void set_thread_cleanup(void* context, ThreadCleanup cleanup) noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
-    thread_cleanup_context_ = context;
-    thread_cleanup_ = cleanup;
-  }
-
- private:
-  void drain_tasks(Task task, void* context, std::size_t task_count) noexcept {
-    for (;;) {
-      const std::size_t index = next_task_.fetch_add(1u, std::memory_order_relaxed);
-      if (index >= task_count) return;
-      task(context, index);
-    }
-  }
-
-  void worker_loop() noexcept {
-    std::uint64_t observed_generation = 0u;
-    for (;;) {
-      Task task = nullptr;
-      void* context = nullptr;
-      std::size_t task_count = 0u;
-      {
-        std::unique_lock<std::mutex> lock(mutex_);
-        work_available_.wait(lock, [this, observed_generation] {
-          return stopping_ || generation_ != observed_generation;
-        });
-        if (stopping_) {
-          void* cleanup_context = thread_cleanup_context_;
-          ThreadCleanup cleanup = thread_cleanup_;
-          lock.unlock();
-          if (cleanup != nullptr) cleanup(cleanup_context);
-          return;
-        }
-        observed_generation = generation_;
-        task = task_;
-        context = task_context_;
-        task_count = task_count_;
-      }
-      drain_tasks(task, context, task_count);
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        ++completed_workers_;
-      }
-      work_complete_.notify_one();
-    }
-  }
-
-  void stop_and_join() noexcept {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      stopping_ = true;
-    }
-    work_available_.notify_all();
-    for (std::thread& worker : workers_) {
-      if (worker.joinable()) worker.join();
-    }
-  }
-
-  std::size_t concurrency_ = 1u;
-  std::vector<std::thread> workers_;
-  std::mutex mutex_;
-  std::condition_variable work_available_;
-  std::condition_variable work_complete_;
-  std::atomic<std::size_t> next_task_{0u};
-  Task task_ = nullptr;
-  void* task_context_ = nullptr;
-  std::size_t task_count_ = 0u;
-  std::size_t completed_workers_ = 0u;
-  std::uint64_t generation_ = 0u;
-  bool stopping_ = false;
-  void* thread_cleanup_context_ = nullptr;
-  ThreadCleanup thread_cleanup_ = nullptr;
-};
-
-void* host_aligned_allocate(std::size_t alignment, std::size_t size) {
-#if defined(_WIN32)
-  return _aligned_malloc(size, alignment);
-#else
-  return std::aligned_alloc(alignment, size);
-#endif
-}
-
-void host_aligned_free(void* pointer) {
-#if defined(_WIN32)
-  _aligned_free(pointer);
-#else
-  std::free(pointer);
-#endif
-}
-
-class AlignedBuffer {
- public:
-  AlignedBuffer() = default;
-  ~AlignedBuffer() { reset(); }
-  AlignedBuffer(const AlignedBuffer&) = delete;
-  AlignedBuffer& operator=(const AlignedBuffer&) = delete;
-
-  bool allocate(std::size_t requested) {
-    reset();
-    const std::size_t useful = std::max<std::size_t>(requested, 1u);
-    if (useful > std::numeric_limits<std::size_t>::max() - (kHostAlignment - 1u)) return false;
-    size_ = (useful + kHostAlignment - 1u) & ~(kHostAlignment - 1u);
-    data_ = host_aligned_allocate(kHostAlignment, size_);
-    if (data_ == nullptr) {
-      size_ = 0u;
-      return false;
-    }
-    std::memset(data_, 0, size_);
-    return true;
-  }
-
-  void reset() noexcept {
-    host_aligned_free(data_);
-    data_ = nullptr;
-    size_ = 0u;
-  }
-
-  [[nodiscard]] void* data() noexcept { return data_; }
-  [[nodiscard]] const void* data() const noexcept { return data_; }
-  [[nodiscard]] std::size_t size() const noexcept { return size_; }
-
- private:
-  void* data_ = nullptr;
-  std::size_t size_ = 0u;
-};
 
 xtbloom_status_t allocate(AlignedBuffer& buffer, std::size_t bytes, const char* purpose,
                           std::string& error) {
@@ -1076,7 +857,13 @@ struct Gfn1CpuExecutionCache::Impl {
   enum class TaskFailure : std::uint8_t { kNone, kAllocation, kException, kUnknown };
 
   explicit Impl(std::int32_t requested_threads)
-      : cpu_threads(resolve_cpu_threads(requested_threads)), workers(cpu_threads) {}
+      : owns_workers(true),
+        workers(std::make_shared<CpuWorkerPool>(resolve_cpu_threads(requested_threads))) {}
+
+  explicit Impl(std::shared_ptr<CpuWorkerPool> shared_workers)
+      : owns_workers(shared_workers == nullptr),
+        workers(shared_workers != nullptr ? std::move(shared_workers)
+                                          : std::make_shared<CpuWorkerPool>(1u)) {}
 
   ~Impl() {
     /* Release owner-thread state before the backend namespace is destroyed.
@@ -1103,19 +890,15 @@ struct Gfn1CpuExecutionCache::Impl {
   std::vector<std::uint8_t> converged;
   std::vector<std::int32_t> statuses;
   bool systems_ready_for_warm = false;
-  const std::size_t cpu_threads;
-  CpuWorkerPool workers;
-
-  static void release_backend_thread_resources(void* backend_context) noexcept {
-    static_cast<CpuLinearAlgebraBackend*>(backend_context)->release_thread_resources();
-  }
+  const bool owns_workers = false;
+  std::shared_ptr<CpuWorkerPool> workers;
 
   xtbloom_status_t ensure_backend(std::string& error) {
     if (backend_initialized) return XTBLOOM_STATUS_SUCCESS;
     const xtbloom_status_t status = gfn2::make_mkl_rt_lp64_backend(backend, error);
     if (status == XTBLOOM_STATUS_SUCCESS) {
       if (backend.production_mkl_isolated()) {
-        workers.set_thread_cleanup(&backend, &release_backend_thread_resources);
+        workers->register_thread_cleanup(backend);
       }
       backend_initialized = true;
     }
@@ -1224,6 +1007,8 @@ struct Gfn1CpuExecutionCache::Impl {
 
 Gfn1CpuExecutionCache::Gfn1CpuExecutionCache(std::int32_t cpu_threads)
     : impl_(std::make_unique<Impl>(cpu_threads)) {}
+Gfn1CpuExecutionCache::Gfn1CpuExecutionCache(std::shared_ptr<CpuWorkerPool> worker_pool)
+    : impl_(std::make_unique<Impl>(std::move(worker_pool))) {}
 Gfn1CpuExecutionCache::~Gfn1CpuExecutionCache() = default;
 
 xtbloom_status_t set_gfn1_cpu_linear_algebra_backend_for_testing(
@@ -1236,11 +1021,8 @@ xtbloom_status_t set_gfn1_cpu_linear_algebra_backend_for_testing(
   }
   cache.impl_->backend = backend;
   /* Internal test providers may own per-thread state too. Install the same
-   * teardown adapter used by isolated production MKL; it is harmless when the
-   * injected backend has no cleanup hook and lets tests prove both owner- and
-   * worker-thread lifetime ordering. */
-  cache.impl_->workers.set_thread_cleanup(
-      &cache.impl_->backend, &Gfn1CpuExecutionCache::Impl::release_backend_thread_resources);
+   * value-copied teardown hook used by isolated production MKL. */
+  cache.impl_->workers->register_thread_cleanup(cache.impl_->backend);
   cache.impl_->backend_initialized = true;
   error.clear();
   return XTBLOOM_STATUS_SUCCESS;
@@ -1298,8 +1080,9 @@ xtbloom_status_t execute_gfn1_cpu(Gfn1CpuExecutionCache& cache, const xtbloom_ba
 
     implementation.systems_ready_for_warm = false;
     Gfn1CpuExecutionCache::Impl::InferenceJob job{implementation, options};
-    implementation.workers.parallel_for(static_cast<std::size_t>(implementation.request.batch_size),
-                                        &job, &Gfn1CpuExecutionCache::Impl::infer_system);
+    implementation.workers->parallel_for(
+        static_cast<std::size_t>(implementation.request.batch_size), &job,
+        &Gfn1CpuExecutionCache::Impl::infer_system);
     bool all_composed = true;
     for (std::int64_t system = 0; system < implementation.request.batch_size; ++system) {
       const std::size_t index = static_cast<std::size_t>(system);
@@ -1401,7 +1184,8 @@ std::size_t persistent_workspace_bytes_gfn1_cpu(Gfn1CpuExecutionCache& cache) no
            vector_bytes(implementation.converged) + vector_bytes(implementation.statuses) +
            vector_bytes(implementation.system_errors) +
            vector_bytes(implementation.inference_statuses) +
-           vector_bytes(implementation.task_failures) + implementation.workers.resident_bytes();
+           vector_bytes(implementation.task_failures) +
+           (implementation.owns_workers ? implementation.workers->resident_bytes() : 0u);
   const HostRequest& request = implementation.request;
   total += vector_bytes(request.atom_offsets) + vector_bytes(request.atomic_numbers) +
            vector_bytes(request.positions) + vector_bytes(request.molecular_charges) +
@@ -1415,7 +1199,7 @@ std::size_t persistent_workspace_bytes_gfn1_cpu(Gfn1CpuExecutionCache& cache) no
 
 std::size_t gfn1_cpu_execution_threads_for_testing(Gfn1CpuExecutionCache& cache) noexcept {
   std::lock_guard<std::mutex> lock(cache.impl_->mutex);
-  return cache.impl_->workers.concurrency();
+  return cache.impl_->workers->concurrency();
 }
 
 }  // namespace xtbloom::detail

@@ -16,6 +16,8 @@ class CpuLinearAlgebraBackend;
 
 namespace xtbloom::detail {
 
+class CpuWorkerPool;
+
 /*
  * Context- or plan-owned CPU execution cache for the complete GFN1 model.
  *
@@ -26,8 +28,10 @@ namespace xtbloom::detail {
 class Gfn1CpuExecutionCache {
  public:
   /* Direct internal tests default to the historical serial executor. Public
-   * contexts and plans always pass their resolved cpu_threads request. */
+   * contexts and plans pass their shared CpuWorkerPool so multiple models and
+   * plans on one context never multiply persistent OS threads. */
   explicit Gfn1CpuExecutionCache(std::int32_t cpu_threads = 1);
+  explicit Gfn1CpuExecutionCache(std::shared_ptr<CpuWorkerPool> worker_pool);
   ~Gfn1CpuExecutionCache();
 
   Gfn1CpuExecutionCache(const Gfn1CpuExecutionCache&) = delete;

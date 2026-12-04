@@ -1868,6 +1868,15 @@ void CpuLinearAlgebraBackend::release_thread_resources() const noexcept {
   }
 }
 
+bool CpuLinearAlgebraBackend::has_thread_cleanup() const noexcept {
+  return thread_cleanup_ != nullptr;
+}
+
+bool CpuLinearAlgebraBackend::same_thread_cleanup(
+    const CpuLinearAlgebraBackend& other) const noexcept {
+  return thread_cleanup_ == other.thread_cleanup_;
+}
+
 xtbloom_status_t make_internal_test_lp64_backend(
     LapackDpotrfWork dpotrf_work, LapackDpoconWork dpocon_work, LapackDsyevdWork dsyevd_work,
     CblasDtrsm dtrsm, CblasDgemm dgemm, BlasSetNumThreadsLocal set_num_threads_local,

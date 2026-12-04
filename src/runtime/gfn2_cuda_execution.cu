@@ -82,6 +82,7 @@
 #include "model/gfn2/scc_mixer.hpp"
 #include "model/gfn2/wavefunction.hpp"
 #include "runtime/backend.hpp"
+#include "runtime/cpu_worker_pool.hpp"
 #include "runtime/cuda_descriptor_validation.hpp"
 #include "runtime/gfn2_cpu_execution.hpp"
 #include "runtime/gfn2_cuda_execution.hpp"
@@ -4496,6 +4497,77 @@ struct Gfn2CudaExecutionCache::Impl {
       if (worker.joinable()) worker.join();
     }
 
+    /* Synchronously capture the validated prefix of caller structs and copy
+     * every HOST-tagged input buffer before enqueue returns, honoring the C ABI
+     * promise that caller HOST descriptors and input bytes may be reused or
+     * released immediately after xtbloom_compute_enqueue /
+     * xtbloom_plan_compute_enqueue returns. CUDA_DEVICE inputs and all result
+     * buffers remain caller-owned borrowed views until COMPLETE. */
+    xtbloom_status_t snapshot_submission(const xtbloom_batch_t& source,
+                                         const xtbloom_compute_options_t& options,
+                                         const xtbloom_batch_result_t& destination,
+                                         std::string& snapshot_error) {
+      source_snapshot = {};
+      options_snapshot = {};
+      destination_snapshot = {};
+      std::memcpy(&source_snapshot, &source,
+                  std::min<std::size_t>(source.struct_size, sizeof(xtbloom_batch_t)));
+      std::memcpy(&options_snapshot, &options,
+                  std::min<std::size_t>(options.struct_size, sizeof(xtbloom_compute_options_t)));
+      std::memcpy(&destination_snapshot, &destination,
+                  std::min<std::size_t>(destination.struct_size, sizeof(xtbloom_batch_result_t)));
+
+      const auto copy_host_view = [&](xtbloom_const_buffer_t& view) -> bool {
+        if (view.data == nullptr || view.memory_space != XTBLOOM_MEMORY_HOST) {
+          return true;
+        }
+        CpuAlignedBuffer owned;
+        if (!owned.allocate(view.size_bytes)) {
+          return false;
+        }
+        if (view.size_bytes != 0u) {
+          std::memcpy(owned.data(), view.data, view.size_bytes);
+        }
+        view.data = owned.data();
+        owned_host_buffers.push_back(std::move(owned));
+        return true;
+      };
+
+      owned_host_buffers.reserve(17u);
+      const bool ok = copy_host_view(source_snapshot.atom_offsets) &&
+                      copy_host_view(source_snapshot.atomic_numbers) &&
+                      copy_host_view(source_snapshot.positions) &&
+                      copy_host_view(source_snapshot.molecular_charges) &&
+                      copy_host_view(source_snapshot.unpaired_electrons) &&
+                      copy_host_view(source_snapshot.point_charge_offsets) &&
+                      copy_host_view(source_snapshot.point_charge_positions) &&
+                      copy_host_view(source_snapshot.point_charge_values) &&
+                      copy_host_view(source_snapshot.point_charge_gammas) &&
+                      copy_host_view(source_snapshot.atomic_potential_shifts) &&
+                      copy_host_view(source_snapshot.charge_response_offsets) &&
+                      copy_host_view(source_snapshot.charge_response_matrix) &&
+                      (source_snapshot.struct_size < XTBLOOM_BATCH_V2_SIZE ||
+                       copy_host_view(source_snapshot.spin_channels)) &&
+                      (source_snapshot.struct_size < XTBLOOM_BATCH_V3_SIZE ||
+                       (copy_host_view(source_snapshot.interaction_descriptors) &&
+                        copy_host_view(source_snapshot.interaction_payload))) &&
+                      (source_snapshot.struct_size < XTBLOOM_BATCH_V4_SIZE ||
+                       (copy_host_view(source_snapshot.cell_matrices) &&
+                        copy_host_view(source_snapshot.periodic_axes)));
+      if (!ok) {
+        owned_host_buffers.clear();
+        snapshot_error =
+            "failed to allocate host-input snapshot for asynchronous CUDA native-periodic bridge";
+        return XTBLOOM_STATUS_ALLOCATION_FAILED;
+      }
+      snapshot_error.clear();
+      return XTBLOOM_STATUS_SUCCESS;
+    }
+
+    xtbloom_batch_t source_snapshot{};
+    xtbloom_compute_options_t options_snapshot{};
+    xtbloom_batch_result_t destination_snapshot{};
+    std::vector<CpuAlignedBuffer> owned_host_buffers;
     std::mutex mutex;
     std::condition_variable condition;
     bool done = false;
@@ -4539,6 +4611,7 @@ struct Gfn2CudaExecutionCache::Impl {
    * The cache is retained per CUDA context so repeated synchronous calls keep
    * the same SCC checkpoint and strict WARM semantics as the CPU backend. */
   std::unique_ptr<Gfn2CpuExecutionCache> native_periodic_cpu_cache;
+  std::atomic<NativePeriodicAsyncState*> active_periodic_bridge_probe{nullptr};
 
   static bool request_semantic_rejection(const PublicResultState& state) noexcept {
     const auto aggregate =
@@ -4563,6 +4636,18 @@ struct Gfn2CudaExecutionCache::Impl {
   }
 
   ~Impl() {
+    /* Join any in-flight periodic async worker outside Impl::mutex so the
+     * worker's locked bridge transaction can complete without lock inversion. */
+    std::shared_ptr<NativePeriodicAsyncState> pending_periodic_bridge;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      active_periodic_bridge_probe.store(nullptr, std::memory_order_release);
+      pending_periodic_bridge = std::move(active_request.native_periodic_async);
+    }
+    if (pending_periodic_bridge != nullptr && pending_periodic_bridge->worker.joinable()) {
+      pending_periodic_bridge->worker.join();
+    }
+
     std::lock_guard<std::mutex> lock(mutex);
     /* CUDA current-device state is thread-local. Context teardown can run on a
      * different thread or after the caller selected another device. Select the
@@ -4617,12 +4702,6 @@ struct Gfn2CudaExecutionCache::Impl {
 #endif
       }
     }
-    if (active_request.native_periodic_async != nullptr &&
-        active_request.native_periodic_async->worker.joinable()) {
-      /* Native periodic async bridge workers reference this implementation;
-       * join them before member teardown begins. */
-      active_request.native_periodic_async->worker.join();
-    }
     if (prepared != nullptr) {
       prepared.reset();
     }
@@ -4644,17 +4723,22 @@ struct Gfn2CudaExecutionCache::Impl {
    * Normal status failures use the diagnostic-preserving settlement helpers;
    * this no-throw path exists so an allocation or string exception can never
    * strand queued work after the public Request rolls back its reservation. */
-  void settle_active_request_exception_noexcept_locked() noexcept {
+  void settle_active_request_exception_noexcept_locked(
+      std::unique_lock<std::mutex>& owner_lock) noexcept {
     if (active_request.id == 0u) return;
 
     if (active_request.native_periodic_async != nullptr) {
-      /* The worker does not take the cache mutex, so joining while this guard
-       * still owns it is safe and guarantees no borrowed descriptor survives a
-       * failed enqueue handoff. */
-      if (active_request.native_periodic_async->worker.joinable()) {
-        active_request.native_periodic_async->worker.join();
-      }
+      /* Release Impl::mutex while joining so the worker can finish its locked
+       * bridge transaction without deadlocking against this guard. */
+      active_periodic_bridge_probe.store(nullptr, std::memory_order_release);
+      std::shared_ptr<NativePeriodicAsyncState> pending_bridge =
+          std::move(active_request.native_periodic_async);
       active_request = {};
+      owner_lock.unlock();
+      if (pending_bridge->worker.joinable()) {
+        pending_bridge->worker.join();
+      }
+      owner_lock.lock();
       return;
     }
 
@@ -4775,15 +4859,18 @@ struct Gfn2CudaExecutionCache::Impl {
 
   xtbloom_status_t execute_native_periodic_cpu_bridge_locked(
       const xtbloom_batch_t& source, const xtbloom_compute_options_t& options,
-      xtbloom_batch_result_t& destination, bool require_prepared_topology, std::string& error) {
+      xtbloom_batch_result_t& destination, bool require_prepared_topology, std::string& error,
+      bool stream_already_fenced = false) {
     if (options.model != XTBLOOM_MODEL_GFN2_XTB) {
       error = "native periodic execution is released only for GFN2";
       return XTBLOOM_STATUS_NOT_IMPLEMENTED;
     }
-    const cudaError_t fence_status = cudaStreamSynchronize(stream);
-    if (fence_status != cudaSuccess) {
-      error = cuda_error_message("CUDA native periodic ingress fence", fence_status);
-      return XTBLOOM_STATUS_INTERNAL_ERROR;
+    if (!stream_already_fenced) {
+      const cudaError_t fence_status = cudaStreamSynchronize(stream);
+      if (fence_status != cudaSuccess) {
+        error = cuda_error_message("CUDA native periodic ingress fence", fence_status);
+        return XTBLOOM_STATUS_INTERNAL_ERROR;
+      }
     }
     xtbloom_status_t status = validate_native_lattice_request_sync(source, error, true);
     if (status != XTBLOOM_STATUS_SUCCESS) return status;
@@ -4863,6 +4950,12 @@ struct Gfn2CudaExecutionCache::Impl {
       error = "failed to allocate the native periodic CPU reference cache";
       return XTBLOOM_STATUS_ALLOCATION_FAILED;
     }
+    /* An accepted periodic bridge attempt supersedes any warm checkpoint held
+     * on the device-native Prepared owner so cross-route WARM cannot observe
+     * stale electronic state from an earlier call. */
+    if (prepared != nullptr) {
+      prepared->inference.warm_checkpoint_ready = false;
+    }
     status = execute_restricted_gfn2_cpu(*native_periodic_cpu_cache, staged.batch, options,
                                          staged.result, error);
     if (status != XTBLOOM_STATUS_SUCCESS) {
@@ -4921,18 +5014,21 @@ struct Gfn2CudaExecutionCache::Impl {
       const xtbloom_batch_t& source, const xtbloom_compute_options_t& options,
       const xtbloom_batch_result_t& destination, bool require_prepared_topology,
       NativePeriodicAsyncState& state, std::string& error) {
-    /* Capture only descriptor values.  The public request contract keeps the
-     * caller-owned arrays and result descriptor alive until request completion;
-     * the worker therefore may safely consume their borrowed pointers after
-     * this enqueue function returns. */
-    const xtbloom_batch_t source_copy = source;
-    const xtbloom_compute_options_t options_copy = options;
-    const xtbloom_batch_result_t destination_copy = destination;
-    xtbloom_batch_result_t* const destination_owner =
-        const_cast<xtbloom_batch_result_t*>(&destination);
+    if (public_scc_start_mode(options) == Gfn2CudaSccStartMode::kWarm &&
+        (native_periodic_cpu_cache == nullptr ||
+         !has_warm_checkpoint_restricted_gfn2_cpu(*native_periodic_cpu_cache))) {
+      error =
+          "CUDA WARM SCC start requires a previous fully converged compatible batch on the "
+          "same execution cache";
+      return XTBLOOM_STATUS_INVALID_ARGUMENT;
+    }
+    const xtbloom_status_t snapshot_status =
+        state.snapshot_submission(source, options, destination, error);
+    if (snapshot_status != XTBLOOM_STATUS_SUCCESS) {
+      return snapshot_status;
+    }
     try {
-      state.worker = std::thread([this, &state, source_copy, options_copy, destination_copy,
-                                  destination_owner, require_prepared_topology] {
+      state.worker = std::thread([this, &state, require_prepared_topology] {
         xtbloom_status_t status = XTBLOOM_STATUS_INTERNAL_ERROR;
         std::string worker_error;
         std::uint32_t worker_result_flags = 0u;
@@ -4941,15 +5037,27 @@ struct Gfn2CudaExecutionCache::Impl {
         try {
           const cudaError_t select_status = cudaSetDevice(device_id);
           if (select_status == cudaSuccess) {
-            xtbloom_batch_result_t worker_result = destination_copy;
-            status = execute_native_periodic_cpu_bridge_locked(
-                source_copy, options_copy, worker_result, require_prepared_topology, worker_error);
-            if (status == XTBLOOM_STATUS_SUCCESS) {
-              /* Result flags are the only descriptor field published by the
-               * asynchronous backend.  Buffer bytes are committed by the bridge
-               * before this store and are observed after the completion record. */
-              destination_owner->flags = worker_result.flags;
-              worker_result_flags = worker_result.flags;
+            /* Fence caller stream outside Impl::mutex so non-blocking
+             * xtbloom_request_query(false) and concurrent request rejection
+             * never stall behind a blocked CUDA stream. */
+            const cudaError_t fence_status = cudaStreamSynchronize(stream);
+            if (fence_status != cudaSuccess) {
+              worker_error = cuda_error_message("CUDA native periodic ingress fence", fence_status);
+              status = XTBLOOM_STATUS_INTERNAL_ERROR;
+            } else {
+              xtbloom_batch_result_t worker_result = state.destination_snapshot;
+              {
+                std::lock_guard<std::mutex> cache_lock(this->mutex);
+                status = execute_native_periodic_cpu_bridge_locked(
+                    state.source_snapshot, state.options_snapshot, worker_result,
+                    require_prepared_topology, worker_error, /*stream_already_fenced=*/true);
+              }
+              if (status == XTBLOOM_STATUS_SUCCESS) {
+                /* Asynchronous enqueue never mutates the caller's const result
+                 * descriptor; result flags are published exclusively through
+                 * xtbloom_request_info_t.result_flags. */
+                worker_result_flags = worker_result.flags;
+              }
             }
           } else {
             worker_error =
@@ -12072,6 +12180,9 @@ xtbloom_status_t execute_restricted_gfn2_cuda_impl(Gfn2CudaExecutionCache& cache
     PublicResultTransaction public_result_transaction;
     public_result_transaction.prior_warm_checkpoint_ready = prior_warm_checkpoint_ready;
     working->inference.warm_checkpoint_ready = false;
+    if (implementation.native_periodic_cpu_cache != nullptr) {
+      invalidate_warm_restricted_gfn2_cpu(*implementation.native_periodic_cpu_cache);
+    }
     status = implementation.enqueue_public_result_prepare_locked(*working, batch, options, result,
                                                                  public_result_transaction, error);
     if (status != XTBLOOM_STATUS_SUCCESS) return fail_working_transaction(status);
@@ -12217,7 +12328,7 @@ xtbloom_status_t enqueue_restricted_gfn2_cuda_impl(
 #endif
   xtbloom_status_t final_status = XTBLOOM_STATUS_INTERNAL_ERROR;
   {
-    std::lock_guard<std::mutex> lock(implementation.mutex);
+    std::unique_lock<std::mutex> lock(implementation.mutex);
     if (implementation.request_poisoned) {
       error = "CUDA execution cache is poisoned by a failed request teardown";
       return XTBLOOM_STATUS_INTERNAL_ERROR;
@@ -12233,12 +12344,13 @@ xtbloom_status_t enqueue_restricted_gfn2_cuda_impl(
     implementation.active_request.id = request_id;
     struct ActiveRequestExceptionGuard {
       Gfn2CudaExecutionCache::Impl& implementation;
+      std::unique_lock<std::mutex>& owner_lock;
       bool armed = true;
       ~ActiveRequestExceptionGuard() {
-        if (armed) implementation.settle_active_request_exception_noexcept_locked();
+        if (armed) implementation.settle_active_request_exception_noexcept_locked(owner_lock);
       }
       void dismiss() noexcept { armed = false; }
-    } exception_guard{implementation};
+    } exception_guard{implementation, lock};
     /* Valid short-prefix callers own no bytes beyond struct_size. Snapshot
      * only the validated prefix so asynchronous host publication never reads
      * optional suffix storage after enqueue returns. */
@@ -12287,6 +12399,8 @@ xtbloom_status_t enqueue_restricted_gfn2_cuda_impl(
         status = implementation.enqueue_native_periodic_cpu_bridge_locked(
             batch, options, result, require_prepared_topology, *bridge_state, error);
         if (status != XTBLOOM_STATUS_SUCCESS) return status;
+        implementation.active_periodic_bridge_probe.store(bridge_state.get(),
+                                                          std::memory_order_release);
         implementation.active_request.native_periodic_async = std::move(bridge_state);
         return XTBLOOM_STATUS_SUCCESS;
       }
@@ -12496,6 +12610,9 @@ xtbloom_status_t enqueue_restricted_gfn2_cuda_impl(
       status = implementation.launch_request_execution_graph_locked(*working, start_mode, error);
       if (status != XTBLOOM_STATUS_SUCCESS) return fail_submitted(status);
       working->inference.warm_checkpoint_ready = false;
+      if (implementation.native_periodic_cpu_cache != nullptr) {
+        invalidate_warm_restricted_gfn2_cpu(*implementation.native_periodic_cpu_cache);
+      }
 
       const auto accept_post_launch_failure = [&](xtbloom_status_t failure) {
         const xtbloom_status_t settled =
@@ -12671,12 +12788,14 @@ xtbloom_status_t enqueue_restricted_gfn2_cuda_impl(
       }
     }
     if (final_status != XTBLOOM_STATUS_SUCCESS) {
+      implementation.active_periodic_bridge_probe.store(nullptr, std::memory_order_release);
       implementation.active_request = {};
     } else if (implementation.active_request.completion_ready) {
       submission.completed_inline = true;
       submission.completion_status = implementation.active_request.completion_status;
       submission.result_flags = implementation.active_request.result_flags;
       submission.completion_error = implementation.active_request.completion_error;
+      implementation.active_periodic_bridge_probe.store(nullptr, std::memory_order_release);
       implementation.active_request = {};
     }
     exception_guard.dismiss();
@@ -12715,10 +12834,35 @@ xtbloom_status_t Gfn2CudaExecutionCache::probe(bool wait,
     return XTBLOOM_STATUS_INTERNAL_ERROR;
   }
   try {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (auto* const fast_bridge =
+            impl_->active_periodic_bridge_probe.load(std::memory_order_acquire);
+        fast_bridge != nullptr) {
+      /* Observe or wait on the periodic worker's own completion record without
+       * taking Impl::mutex, keeping xtbloom_request_query(false) strictly O(1)
+       * and non-blocking even while the worker runs CPU SCC or stream sync. */
+      std::unique_lock<std::mutex> bridge_lock(fast_bridge->mutex);
+      if (!fast_bridge->done) {
+        if (!wait) {
+          result.complete = false;
+          return XTBLOOM_STATUS_SUCCESS;
+        }
+        fast_bridge->condition.wait(bridge_lock, [fast_bridge] { return fast_bridge->done; });
+      }
+      result.complete = true;
+      result.completion_status = fast_bridge->status;
+      result.result_flags = fast_bridge->result_flags;
+      result.completion_error = fast_bridge->error;
+      return XTBLOOM_STATUS_SUCCESS;
+    }
+    std::unique_lock<std::mutex> lock(impl_->mutex);
     auto& active = impl_->active_request;
     if (active.native_periodic_async != nullptr) {
-      auto& bridge = *active.native_periodic_async;
+      std::shared_ptr<Gfn2CudaExecutionCache::Impl::NativePeriodicAsyncState> bridge_owner =
+          active.native_periodic_async;
+      /* Release Impl::mutex before waiting so the worker thread can acquire it
+       * to run the periodic bridge without deadlocking or blocking probes. */
+      lock.unlock();
+      auto& bridge = *bridge_owner;
       std::unique_lock<std::mutex> bridge_lock(bridge.mutex);
       if (!bridge.done) {
         if (!wait) {
@@ -12940,13 +13084,17 @@ xtbloom_status_t Gfn2CudaExecutionCache::probe(bool wait,
 void Gfn2CudaExecutionCache::settle_noexcept() noexcept {
   if (impl_ == nullptr) return;
   try {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::unique_lock<std::mutex> lock(impl_->mutex);
     if (impl_->active_request.id == 0u) return;
     if (impl_->active_request.native_periodic_async != nullptr) {
-      if (impl_->active_request.native_periodic_async->worker.joinable()) {
-        impl_->active_request.native_periodic_async->worker.join();
-      }
+      impl_->active_periodic_bridge_probe.store(nullptr, std::memory_order_release);
+      std::shared_ptr<Impl::NativePeriodicAsyncState> pending_bridge =
+          std::move(impl_->active_request.native_periodic_async);
       impl_->active_request = {};
+      lock.unlock();
+      if (pending_bridge->worker.joinable()) {
+        pending_bridge->worker.join();
+      }
       return;
     }
     if (impl_->active_request.completion_ready) {
@@ -13189,16 +13337,17 @@ xtbloom_status_t Gfn2CudaExecutionCache::prepare_topology_only(
           make_topology_only_seed(*topology, options, key, positions, point_positions, point_values,
                                   point_gammas, periodic_shifts, periodic_response, error);
       if (status == XTBLOOM_STATUS_SUCCESS) {
-        /* Build the asynchronous request execution graph lazily on first
-         * enqueue (matching prepare_host). Synchronous plan execution uses the
-         * device-resident early-stop SCC loop directly and never launches the
-         * bounded-unrolled request graph, so constructing it eagerly at plan
-         * creation wastes seconds of graph instantiation time and device memory
-         * for large max_iterations / multi-system batches. */
+        /* Eagerly instantiate and upload the asynchronous request execution
+         * graph during xtbloom_plan_create (prepare_topology_only). Deferring
+         * cuGraphInstantiateWithFlags / cudaGraphUpload into
+         * xtbloom_plan_compute_enqueue violates non-blocking plan admission and
+         * deadlocks inside libcuda when a CUDA stream holds an active
+         * cudaLaunchHostFunc callback. Context-level prepare_host still defers
+         * request-graph instantiation for synchronous xtbloom_compute callers. */
         status = impl_->build_candidate(std::move(key), std::move(positions),
                                         std::move(point_positions), std::move(point_values),
                                         std::move(point_gammas), std::move(periodic_shifts),
-                                        std::move(periodic_response), candidate, error, false);
+                                        std::move(periodic_response), candidate, error, true);
       }
     } catch (const std::bad_alloc&) {
       error = "failed to allocate host metadata for the CUDA GFN2 runtime candidate";
