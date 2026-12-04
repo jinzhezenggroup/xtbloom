@@ -2,7 +2,6 @@
 // xtbloom's CUDA/MKL additional permission is in CUDA_MKL_LINKING_EXCEPTION.
 
 #include <cuda_runtime_api.h>
-#include <stdio.h>
 
 #include <array>
 #include <cmath>
@@ -291,7 +290,7 @@ __device__ bool wsc_collect_active_block(const Gfn2NativePeriodicMultipoleDevice
   const std::int64_t begin = batch.direct_translation_offsets[system];
   const std::int64_t end = batch.direct_translation_offsets[system + 1];
 
-  double local_min = __longlong_as_double(0x7ff0000000000000ULL);
+  double local_min = __longlong_as_double(0x7ff0000000000000LL);
   for (std::int64_t translation = begin + tid; translation < end; translation += blockDim.x) {
     double vector[3]{};
     double squared = 0.0;
@@ -403,8 +402,16 @@ __device__ bool wsc_collect_active_block(const Gfn2NativePeriodicMultipoleDevice
     }
   }
   __syncthreads();
-  return isfinite(shape_sum) && isfinite(sum_gradient[0]) && isfinite(sum_gradient[1]) &&
-         isfinite(sum_gradient[2]);
+  bool finite = isfinite(shape_sum) && isfinite(sum_gradient[0]) && isfinite(sum_gradient[1]) &&
+                isfinite(sum_gradient[2]);
+  for (int component = 0; component < 9; ++component) {
+    if (!isfinite(sum_strain[component])) finite = false;
+  }
+  if (!finite) {
+    if (tid == 0) (void)fail_system(system_errors, system, DeviceError::kNonfiniteArithmetic);
+    return false;
+  }
+  return true;
 }
 
 __device__ bool matrix_terms_block(const Gfn2NativePeriodicMultipoleDeviceBatch& batch,
@@ -989,7 +996,9 @@ __global__ void native_periodic_multipole_kernel(
     }
   }
   __syncthreads();
-  if (!shared_ok) return;
+  const int initial_ok = shared_ok;
+  __syncthreads();
+  if (!initial_ok) return;
 
   const std::int64_t atom_begin = shared_atom_begin;
   const std::int64_t atom_count = shared_atom_count;
@@ -1027,9 +1036,10 @@ __global__ void native_periodic_multipole_kernel(
         }
       }
       __syncthreads();
-      if (!shared_ok) return;
-
-      const double radius = shared_radius;
+      const int radius_ok = shared_ok;
+      const double radius = radius_ok ? shared_radius : 0.0;
+      __syncthreads();
+      if (!radius_ok) return;
       const double* mi = batch.atomic_dipoles + 3 * first;
       const double* mj = batch.atomic_dipoles + 3 * second;
       const double* ti = batch.atomic_quadrupoles + 6 * first;
@@ -1059,9 +1069,16 @@ __global__ void native_periodic_multipole_kernel(
           }
         }
         __syncthreads();
-        if (!shared_active) continue;
+        const int active = shared_active;
+        double vector[3] = {0.0, 0.0, 0.0};
+        if (active) {
+          vector[0] = shared_vector[0];
+          vector[1] = shared_vector[1];
+          vector[2] = shared_vector[2];
+        }
+        __syncthreads();
+        if (!active) continue;
 
-        const double vector[3] = {shared_vector[0], shared_vector[1], shared_vector[2]};
         const double reverse_vector[3] = {-vector[0], -vector[1], -vector[2]};
         MultipoleTerms forward{}, reverse{};
         MultipoleDerivatives derivative{};
@@ -1108,7 +1125,9 @@ __global__ void native_periodic_multipole_kernel(
           }
         }
         __syncthreads();
-        if (!shared_ok) return;
+        const int pair_ok = shared_ok;
+        __syncthreads();
+        if (!pair_ok) return;
       }
     }
 
@@ -1125,14 +1144,16 @@ __global__ void native_periodic_multipole_kernel(
       }
     }
     __syncthreads();
-    if (!shared_ok) return;
+    const int self_radius_ok = shared_ok;
+    const double radius = self_radius_ok ? shared_radius : 0.0;
+    __syncthreads();
+    if (!self_radius_ok) return;
     if (!wsc_collect_active_block(batch, system, zero, true, shared_reduce, shared_ref_idx,
                                   &shared_active_count, shared_active_list, minimum, shape_sum,
                                   reference, sum_gradient, sum_strain, system_errors)) {
       return;
     }
 
-    const double radius = shared_radius;
     const double* dipole = batch.atomic_dipoles + 3 * atom;
     const double* quadrupole = batch.atomic_quadrupoles + 6 * atom;
     const bool use_active_list = shared_active_count <= kMaxCachedActiveWsc;
@@ -1156,9 +1177,16 @@ __global__ void native_periodic_multipole_kernel(
         }
       }
       __syncthreads();
-      if (!shared_active) continue;
+      const int active = shared_active;
+      double vector[3] = {0.0, 0.0, 0.0};
+      if (active) {
+        vector[0] = shared_vector[0];
+        vector[1] = shared_vector[1];
+        vector[2] = shared_vector[2];
+      }
+      __syncthreads();
+      if (!active) continue;
 
-      const double vector[3] = {shared_vector[0], shared_vector[1], shared_vector[2]};
       const double derivative_vector[3] = {-vector[0], -vector[1], -vector[2]};
       MultipoleTerms matrix{}, energy_terms{};
       MultipoleDerivatives derivative{};
@@ -1193,7 +1221,9 @@ __global__ void native_periodic_multipole_kernel(
         }
       }
       __syncthreads();
-      if (!shared_ok) return;
+      const int self_ok = shared_ok;
+      __syncthreads();
+      if (!self_ok) return;
     }
   }
 

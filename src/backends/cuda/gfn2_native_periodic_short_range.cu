@@ -451,7 +451,9 @@ __global__ void native_periodic_coordination_vjp_kernel(
     }
   }
   __syncthreads();
-  if (valid == 0) return;
+  const int topology_valid = valid;
+  __syncthreads();
+  if (topology_valid == 0) return;
 
   for (std::int64_t atom = atom_begin + threadIdx.x; atom < atom_end; atom += blockDim.x) {
     const double* const position = workspace.wrapped_positions + atom * 3;
@@ -470,7 +472,10 @@ __global__ void native_periodic_coordination_vjp_kernel(
     }
   }
   __syncthreads();
-  if (valid == 0 || !system_is_valid(system_errors, system)) return;
+  const int seed_valid = valid;
+  const bool system_ok = system_is_valid(system_errors, system);
+  __syncthreads();
+  if (seed_valid == 0 || !system_ok) return;
 
   for (std::int64_t target = atom_begin + threadIdx.x; target < atom_end; target += blockDim.x) {
     double contribution[3] = {gradients[target * 3], gradients[target * 3 + 1],
@@ -516,8 +521,7 @@ __global__ void native_periodic_coordination_vjp_kernel(
         }
       }
     }
-    if (valid != 0 && isfinite(contribution[0]) && isfinite(contribution[1]) &&
-        isfinite(contribution[2])) {
+    if (isfinite(contribution[0]) && isfinite(contribution[1]) && isfinite(contribution[2])) {
       gradient_scratch[target * 3] = contribution[0];
       gradient_scratch[target * 3 + 1] = contribution[1];
       gradient_scratch[target * 3 + 2] = contribution[2];

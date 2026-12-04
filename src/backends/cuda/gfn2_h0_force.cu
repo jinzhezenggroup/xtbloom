@@ -367,7 +367,9 @@ __global__ void preflight_and_seed_kernel(Gfn2IntegralDeviceBatch batch, Gfn2H0D
     }
   }
   __syncthreads();
-  if (valid == 0) {
+  const int ranges_valid = valid;
+  __syncthreads();
+  if (ranges_valid == 0) {
     return;
   }
 

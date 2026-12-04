@@ -690,19 +690,37 @@ cudaError_t validate_force_binding(const Gfn2EnergyForceExecutionDevicePlan& pla
       workspace.coordination_strain_scratch != nullptr ||
       workspace.coordination_strain_elements != 0;
   std::int64_t strain_elements = 0;
-  if (strain_enabled &&
-      (!native_periodic_force || !checked_product(batch_size, 9, &strain_elements) ||
-       results.strain_derivatives == nullptr || results.strain_elements != strain_elements ||
-       intermediates.strain_derivatives == nullptr ||
-       intermediates.strain_elements != strain_elements ||
-       workspace.coordination_strain_scratch == nullptr ||
-       workspace.coordination_strain_elements < strain_elements ||
-       intermediates.h0.strain_derivatives != intermediates.strain_derivatives ||
-       intermediates.h0.strain_elements != strain_elements ||
-       intermediates.classical.strain_derivatives != intermediates.strain_derivatives ||
-       intermediates.classical.strain_elements != strain_elements ||
-       results.strain_derivatives == intermediates.strain_derivatives)) {
-    return cudaErrorInvalidValue;
+  if (strain_enabled) {
+    AddressRange result_strain_range;
+    AddressRange intermediate_strain_range;
+    AddressRange coordination_strain_range;
+    if (!native_periodic_force || !checked_product(batch_size, 9, &strain_elements) ||
+        results.strain_derivatives == nullptr || results.strain_elements != strain_elements ||
+        intermediates.strain_derivatives == nullptr ||
+        intermediates.strain_elements != strain_elements ||
+        workspace.coordination_strain_scratch == nullptr ||
+        workspace.coordination_strain_elements < strain_elements ||
+        intermediates.h0.strain_derivatives != intermediates.strain_derivatives ||
+        intermediates.h0.strain_elements != strain_elements ||
+        intermediates.classical.strain_derivatives != intermediates.strain_derivatives ||
+        intermediates.classical.strain_elements != strain_elements ||
+        reinterpret_cast<std::uintptr_t>(results.strain_derivatives) % alignof(double) != 0u ||
+        reinterpret_cast<std::uintptr_t>(intermediates.strain_derivatives) % alignof(double) !=
+            0u ||
+        reinterpret_cast<std::uintptr_t>(workspace.coordination_strain_scratch) % alignof(double) !=
+            0u ||
+        !make_address_range(results.strain_derivatives, strain_elements, sizeof(double),
+                            &result_strain_range) ||
+        !make_address_range(intermediates.strain_derivatives, strain_elements, sizeof(double),
+                            &intermediate_strain_range) ||
+        !make_address_range(workspace.coordination_strain_scratch,
+                            workspace.coordination_strain_elements, sizeof(double),
+                            &coordination_strain_range) ||
+        ranges_overlap(result_strain_range, intermediate_strain_range) ||
+        ranges_overlap(result_strain_range, coordination_strain_range) ||
+        ranges_overlap(intermediate_strain_range, coordination_strain_range)) {
+      return cudaErrorInvalidValue;
+    }
   }
   if (!physics_masks_valid || input.plan_token != token || results.plan_token != token ||
       intermediates.plan_token != token || workspace.plan_token != token ||

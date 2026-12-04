@@ -203,8 +203,15 @@ __device__ bool wsc_summary(const Gfn2NativePeriodicEwaldDeviceBatch& batch, std
       }
     }
   }
-  return isfinite(shape_sum) && isfinite(sum_gradient[0]) && isfinite(sum_gradient[1]) &&
-         isfinite(sum_gradient[2]);
+  bool finite = isfinite(shape_sum) && isfinite(sum_gradient[0]) && isfinite(sum_gradient[1]) &&
+                isfinite(sum_gradient[2]);
+  for (int index = 0; index < 9; ++index) {
+    if (!isfinite(sum_strain[index])) finite = false;
+  }
+  if (!finite) {
+    return fail_system(system_errors, system, DeviceError::kNonfiniteArithmetic);
+  }
+  return true;
 }
 
 __device__ bool wsc_image(const Gfn2NativePeriodicEwaldDeviceBatch& batch, std::int64_t system,
@@ -467,7 +474,9 @@ __device__ bool add_pair_block(const Gfn2NativePeriodicEwaldDeviceBatch& batch,
     }
   }
   __syncthreads();
-  return *shared_pair_ok != 0;
+  const int pair_ok = *shared_pair_ok;
+  __syncthreads();
+  return pair_ok != 0;
 }
 
 __global__ void native_periodic_ewald_kernel(Gfn2NativePeriodicEwaldDeviceBatch batch,
