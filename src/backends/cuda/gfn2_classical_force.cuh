@@ -131,6 +131,10 @@ struct Gfn2ClassicalForceDeviceOutput {
   double* forces = nullptr;
   std::int64_t force_elements = 0;
   std::uint64_t plan_token = 0u;
+  /* Optional row-major 3x3 dE/d(epsilon) accumulator (batch_size * 9 doubles)
+   * populated only for native periodic batches. */
+  double* strain_derivatives = nullptr;
+  std::int64_t strain_elements = 0;
 };
 
 /*
@@ -176,6 +180,8 @@ struct Gfn2ClassicalForceDeviceWorkspace {
   Gfn2NativePeriodicEwaldDeviceWorkspace native_ewald_workspace{};
   Gfn2NativePeriodicMultipoleDeviceWorkspace native_multipole_workspace{};
   Gfn2NativePeriodicD4DeviceWorkspace native_d4_workspace{};
+  double* strain_scratch = nullptr;
+  std::int64_t strain_elements = 0;
 };
 
 static_assert(std::is_trivially_copyable_v<Gfn2ClassicalForceDevicePlan>);

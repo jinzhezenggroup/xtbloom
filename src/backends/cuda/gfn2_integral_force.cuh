@@ -45,6 +45,10 @@ struct Gfn2IntegralForceDeviceOutput {
   double* gradients = nullptr;
   std::int64_t gradient_elements = 0;
   std::uint64_t plan_token = 0u;
+  /* Optional row-major 3x3 dE/d(epsilon) accumulator (batch_size * 9 doubles)
+   * populated only for native periodic batches. */
+  double* strain_derivatives = nullptr;
+  std::int64_t strain_elements = 0;
 };
 
 struct Gfn2IntegralForceDeviceWorkspace {
@@ -53,6 +57,8 @@ struct Gfn2IntegralForceDeviceWorkspace {
   std::uint32_t* sequence_active = nullptr;
   std::int64_t sequence_elements = 0;
   std::uint64_t plan_token = 0u;
+  double* strain_scratch = nullptr;
+  std::int64_t strain_elements = 0;
 };
 
 static_assert(std::is_trivially_copyable_v<Gfn2IntegralForceDeviceInput>);

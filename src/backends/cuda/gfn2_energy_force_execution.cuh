@@ -100,6 +100,10 @@ struct Gfn2EnergyForceExecutionDeviceResults {
   Gfn2TotalEnergyDeviceResults energy{};
   Gfn2ForceCompositionDeviceOutput forces{};
   std::uint64_t plan_token = 0u;
+  /* Optional symmetric 3x3 dE/d(epsilon) output (batch_size * 9 doubles) for
+   * native periodic batches. */
+  double* strain_derivatives = nullptr;
+  std::int64_t strain_elements = 0;
 };
 
 /*
@@ -120,6 +124,11 @@ struct Gfn2EnergyForceExecutionDeviceIntermediates {
   Gfn2ForceCompositionDeviceOutput forces{};
   ExternalEnergyDeviceOutput external_energy{};
   std::uint64_t plan_token = 0u;
+  /* Shared unpublished native periodic strain accumulator (batch_size * 9
+   * doubles) populated sequentially by H0, integrals, H0 CN VJP, and classical
+   * force stages before final symmetric publication. */
+  double* strain_derivatives = nullptr;
+  std::int64_t strain_elements = 0;
 };
 
 /* Caller-owned, allocation-free storage for every nested stage. */
@@ -161,6 +170,9 @@ struct Gfn2EnergyForceExecutionDeviceWorkspace {
   std::uint32_t* plan_failure = nullptr;
   std::int64_t plan_failure_elements = 0;
   std::uint64_t plan_token = 0u;
+  /* Transactional scratch for the H0 periodic CN VJP strain pass. */
+  double* coordination_strain_scratch = nullptr;
+  std::int64_t coordination_strain_elements = 0;
 };
 
 /* Per-stage details plus one stable execution-level error projection. */

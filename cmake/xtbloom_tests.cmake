@@ -1823,6 +1823,17 @@ endfunction()
         )
       endforeach()
       unset(gfn1_cuda_suffix)
+      foreach(memory_mode IN ITEMS host device mixed)
+        if(memory_mode STREQUAL "host")
+          set(periodic_cuda_suffix "")
+        else()
+          set(periodic_cuda_suffix "_${memory_mode}")
+        endif()
+        xtbloom_add_conformance_python_test(xtbloom.conformance.periodic_public_cuda${periodic_cuda_suffix} SKIP_UNAVAILABLE LABELS "conformance;public-api;periodic;cuda"
+          ARGS tools/conformance/xtbloom_public_api.py --manifest ${CMAKE_CURRENT_SOURCE_DIR}/data/conformance/periodic/manifest.json --library $<TARGET_FILE:xtbloom> --backend cuda --memory-mode ${memory_mode} --actual-dir ${CMAKE_CURRENT_BINARY_DIR}/conformance/periodic-public-api-cuda-${memory_mode} --skip-backend-unavailable
+        )
+      endforeach()
+      unset(periodic_cuda_suffix)
       xtbloom_add_conformance_python_test(xtbloom.conformance.public_cuda SKIP_UNAVAILABLE LABELS "conformance;public-api"
         ARGS tools/conformance/xtbloom_public_api.py --library $<TARGET_FILE:xtbloom> --backend cuda --memory-mode host --actual-dir ${CMAKE_CURRENT_BINARY_DIR}/conformance/public-api --skip-backend-unavailable
       )

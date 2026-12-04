@@ -285,6 +285,62 @@ int test_periodic_short_range_parity_and_peer_isolation(cudaStream_t stream, int
             batch, workspace, coordination.get(), repulsion_energy.get(),
             reinterpret_cast<double*>(system_errors.get()), strain.get(), system_errors.get(),
             device_error.get(), stream) == cudaErrorInvalidValue);
+
+  /* Native periodic coordination VJP must match CPU coordination gradients and
+   * all 9 cell-strain components (including self-image T != 0 contributions)
+   * while isolating an inactive/masked peer. */
+  const std::vector<double> dE_dcn{0.25, -0.15, 0.35, 0.4, -0.2, 0.1};
+  std::vector<double> cpu_vjp_gradients(18, 0.0);
+  std::vector<double> cpu_vjp_strain(18, 0.0);
+  CHECK(xtbloom::detail::gfn2::add_periodic_coordination_gradient_cpu(
+            coordination_plan, periodic_plan, geometry, dE_dcn.data(), cpu_vjp_gradients.data(),
+            cpu_vjp_strain.data(), host_workspace_view, error) == XTBLOOM_STATUS_SUCCESS);
+
+  DeviceBuffer<double> d_dE_dcn;
+  DeviceBuffer<double> d_vjp_gradients;
+  DeviceBuffer<double> d_vjp_gradient_scratch;
+  DeviceBuffer<double> d_vjp_strain;
+  DeviceBuffer<double> d_vjp_strain_scratch;
+  DeviceBuffer<std::uint8_t> d_active_mask;
+  DeviceBuffer<std::uint32_t> d_sequence;
+  CHECK(d_dE_dcn.allocate(6) == cudaSuccess);
+  CHECK(d_vjp_gradients.allocate(18) == cudaSuccess);
+  CHECK(d_vjp_gradient_scratch.allocate(18) == cudaSuccess);
+  CHECK(d_vjp_strain.allocate(18) == cudaSuccess);
+  CHECK(d_vjp_strain_scratch.allocate(18) == cudaSuccess);
+  CHECK(d_active_mask.allocate(2) == cudaSuccess);
+  CHECK(d_sequence.allocate(1) == cudaSuccess);
+  const std::vector<double> vjp_grad_seed(18, 0.0);
+  const std::vector<double> vjp_strain_seed{0.0,       0.0,       0.0,       0.0,       0.0,
+                                            0.0,       0.0,       0.0,       0.0,       kSentinel,
+                                            kSentinel, kSentinel, kSentinel, kSentinel, kSentinel,
+                                            kSentinel, kSentinel, kSentinel};
+  const std::vector<std::uint8_t> active_mask{1u, 0u};
+  CHECK(d_dE_dcn.upload(dE_dcn, stream) == cudaSuccess);
+  CHECK(d_vjp_gradients.upload(vjp_grad_seed, stream) == cudaSuccess);
+  CHECK(d_vjp_strain.upload(vjp_strain_seed, stream) == cudaSuccess);
+  CHECK(d_active_mask.upload(active_mask, stream) == cudaSuccess);
+  Gfn2NativePeriodicShortRangeDeviceBatch vjp_batch = batch;
+  vjp_batch.active_mask = d_active_mask.get();
+  vjp_batch.active_mask_elements = 2;
+  CUDA_CHECK(xtbloom::detail::cuda::reset_gfn2_native_periodic_short_range_errors_cuda(
+      2, system_errors.get(), device_error.get(), stream));
+  CUDA_CHECK(xtbloom::detail::cuda::add_gfn2_native_periodic_coordination_vjp_cuda(
+      vjp_batch, workspace, d_dE_dcn.get(), d_vjp_gradients.get(), d_vjp_gradient_scratch.get(), 18,
+      d_sequence.get(), system_errors.get(), device_error.get(), stream, d_vjp_strain.get(),
+      d_vjp_strain_scratch.get(), 18));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  std::vector<double> gpu_vjp_gradients(18);
+  std::vector<double> gpu_vjp_strain(18);
+  CHECK(d_vjp_gradients.download(gpu_vjp_gradients, stream) == cudaSuccess);
+  CHECK(d_vjp_strain.download(gpu_vjp_strain, stream) == cudaSuccess);
+  CHECK(cudaStreamSynchronize(stream) == cudaSuccess);
+  for (std::size_t i = 0; i < 9u; ++i) {
+    CHECK(close(gpu_vjp_gradients[i], cpu_vjp_gradients[i]));
+    CHECK(close(gpu_vjp_strain[i], cpu_vjp_strain[i]));
+    CHECK(gpu_vjp_gradients[9u + i] == 0.0);
+    CHECK(gpu_vjp_strain[9u + i] == kSentinel);
+  }
   return 0;
 }
 

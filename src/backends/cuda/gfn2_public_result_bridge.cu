@@ -26,7 +26,8 @@ constexpr std::uint32_t kKnownProperties =
     static_cast<std::uint32_t>(XTBLOOM_COMPUTE_STRAIN_DERIVATIVES);
 constexpr std::uint32_t kKnownResultFlags =
     static_cast<std::uint32_t>(XTBLOOM_RESULT_FORCES_EXCLUDE_EXTERNAL_OPERATOR_DERIVATIVES) |
-    static_cast<std::uint32_t>(XTBLOOM_RESULT_DIPOLE_MOMENTS);
+    static_cast<std::uint32_t>(XTBLOOM_RESULT_DIPOLE_MOMENTS) |
+    static_cast<std::uint32_t>(XTBLOOM_RESULT_STRAIN_DERIVATIVES);
 
 using BridgeError = Gfn2PublicResultBridgeError;
 using Route = Gfn2PublicResultRoute;
@@ -37,6 +38,7 @@ struct ExpectedExtents {
   std::int64_t atomic_charges = 0;
   std::int64_t point_forces = 0;
   std::int64_t dipole_moments = 0;
+  std::int64_t strain_derivatives = 0;
   std::int64_t diagnostics = 0;
 };
 
@@ -60,9 +62,11 @@ __host__ __device__ bool expected_extents(const Gfn2PublicResultBridgeDevicePlan
   std::int64_t atom_coordinates = 0;
   std::int64_t point_coordinates = 0;
   std::int64_t batch_coordinates = 0;
+  std::int64_t strain_components = 0;
   if (!checked_times_three(plan.total_atoms, atom_coordinates) ||
       !checked_times_three(plan.total_point_charges, point_coordinates) ||
-      !checked_times_three(plan.batch_size, batch_coordinates)) {
+      !checked_times_three(plan.batch_size, batch_coordinates) ||
+      !checked_times_three(batch_coordinates, strain_components)) {
     return false;
   }
   extents.energies = property_requested(plan, XTBLOOM_COMPUTE_ENERGY) ? plan.batch_size : 0;
@@ -73,6 +77,8 @@ __host__ __device__ bool expected_extents(const Gfn2PublicResultBridgeDevicePlan
       property_requested(plan, XTBLOOM_COMPUTE_POINT_CHARGE_FORCES) ? point_coordinates : 0;
   extents.dipole_moments =
       property_requested(plan, XTBLOOM_COMPUTE_DIPOLE_MOMENTS) ? batch_coordinates : 0;
+  extents.strain_derivatives =
+      property_requested(plan, XTBLOOM_COMPUTE_STRAIN_DERIVATIVES) ? strain_components : 0;
   extents.diagnostics = plan.batch_size;
   return true;
 }
@@ -186,6 +192,7 @@ bool valid_launch_binding(const Gfn2PublicResultBridgeDevicePlan& plan,
       structurally_safe_buffer(input.point_forces, input.point_force_elements, alignof(double)) &&
       structurally_safe_buffer(input.dipole_moments, input.dipole_moment_elements,
                                alignof(double)) &&
+      structurally_safe_buffer(input.strain_derivatives, input.strain_elements, alignof(double)) &&
       structurally_safe_buffer(input.iterations, input.batch_elements, alignof(std::int32_t)) &&
       structurally_safe_buffer(input.converged, input.batch_elements, alignof(std::uint8_t)) &&
       structurally_safe_buffer(input.system_statuses, input.batch_elements,
@@ -204,6 +211,8 @@ bool valid_launch_binding(const Gfn2PublicResultBridgeDevicePlan& plan,
                                alignof(double)) &&
       structurally_safe_buffer(device_staging.dipole_moments, device_staging.dipole_moment_elements,
                                alignof(double)) &&
+      structurally_safe_buffer(device_staging.strain_derivatives, device_staging.strain_elements,
+                               alignof(double)) &&
       structurally_safe_buffer(device_staging.iterations, device_staging.batch_elements,
                                alignof(std::int32_t)) &&
       structurally_safe_buffer(device_staging.converged, device_staging.batch_elements,
@@ -215,6 +224,7 @@ bool valid_launch_binding(const Gfn2PublicResultBridgeDevicePlan& plan,
       structurally_safe_destination(destinations.atomic_charges, alignof(double)) &&
       structurally_safe_destination(destinations.point_forces, alignof(double)) &&
       structurally_safe_destination(destinations.dipole_moments, alignof(double)) &&
+      structurally_safe_destination(destinations.strain_derivatives, alignof(double)) &&
       structurally_safe_destination(destinations.iterations, alignof(std::int32_t)) &&
       structurally_safe_destination(destinations.converged, alignof(std::uint8_t)) &&
       structurally_safe_destination(destinations.system_statuses, alignof(xtbloom_status_t)) &&
@@ -223,6 +233,7 @@ bool valid_launch_binding(const Gfn2PublicResultBridgeDevicePlan& plan,
       structurally_safe_staging(staging.atomic_charges, alignof(double)) &&
       structurally_safe_staging(staging.point_forces, alignof(double)) &&
       structurally_safe_staging(staging.dipole_moments, alignof(double)) &&
+      structurally_safe_staging(staging.strain_derivatives, alignof(double)) &&
       structurally_safe_staging(staging.iterations, alignof(std::int32_t)) &&
       structurally_safe_staging(staging.converged, alignof(std::uint8_t)) &&
       structurally_safe_staging(staging.system_statuses, alignof(xtbloom_status_t)) &&
@@ -233,14 +244,15 @@ bool valid_launch_binding(const Gfn2PublicResultBridgeDevicePlan& plan,
       diagnostics.control_elements >= 0;
   if (!fields_safe) return false;
 
-  RangeList<12> device_reads;
-  RangeList<9> device_writes;
+  RangeList<13> device_reads;
+  RangeList<10> device_writes;
   const bool device_ranges_valid =
       device_reads.add(input.energies, input.energy_elements, sizeof(double)) &&
       device_reads.add(input.qm_forces, input.qm_force_elements, sizeof(double)) &&
       device_reads.add(input.atomic_charges, input.atomic_charge_elements, sizeof(double)) &&
       device_reads.add(input.point_forces, input.point_force_elements, sizeof(double)) &&
       device_reads.add(input.dipole_moments, input.dipole_moment_elements, sizeof(double)) &&
+      device_reads.add(input.strain_derivatives, input.strain_elements, sizeof(double)) &&
       device_reads.add(input.iterations, input.batch_elements, sizeof(std::int32_t)) &&
       device_reads.add(input.converged, input.batch_elements, sizeof(std::uint8_t)) &&
       device_reads.add(input.system_statuses, input.batch_elements, sizeof(xtbloom_status_t)) &&
@@ -257,6 +269,8 @@ bool valid_launch_binding(const Gfn2PublicResultBridgeDevicePlan& plan,
                         sizeof(double)) &&
       device_writes.add(device_staging.dipole_moments, device_staging.dipole_moment_elements,
                         sizeof(double)) &&
+      device_writes.add(device_staging.strain_derivatives, device_staging.strain_elements,
+                        sizeof(double)) &&
       device_writes.add(device_staging.iterations, device_staging.batch_elements,
                         sizeof(std::int32_t)) &&
       device_writes.add(device_staging.converged, device_staging.batch_elements,
@@ -266,7 +280,7 @@ bool valid_launch_binding(const Gfn2PublicResultBridgeDevicePlan& plan,
       device_writes.add(diagnostics.control, 1, sizeof(Gfn2PublicResultBridgeControl));
   if (!device_ranges_valid || !disjoint_writes(device_reads, device_writes)) return false;
 
-  RangeList<10> host_writes;
+  RangeList<11> host_writes;
   const bool host_ranges_valid =
       host_writes.add(staging.energies.data, staging.energies.elements, sizeof(double)) &&
       host_writes.add(staging.qm_forces.data, staging.qm_forces.elements, sizeof(double)) &&
@@ -274,6 +288,8 @@ bool valid_launch_binding(const Gfn2PublicResultBridgeDevicePlan& plan,
                       sizeof(double)) &&
       host_writes.add(staging.point_forces.data, staging.point_forces.elements, sizeof(double)) &&
       host_writes.add(staging.dipole_moments.data, staging.dipole_moments.elements,
+                      sizeof(double)) &&
+      host_writes.add(staging.strain_derivatives.data, staging.strain_derivatives.elements,
                       sizeof(double)) &&
       host_writes.add(staging.iterations.data, staging.iterations.elements, sizeof(std::int32_t)) &&
       host_writes.add(staging.converged.data, staging.converged.elements, sizeof(std::uint8_t)) &&
@@ -327,7 +343,10 @@ __host__ __device__ BridgeError static_contract_error(
       (plan.requested_properties & ~kKnownProperties) != 0u ||
       (plan.result_flags & ~kKnownResultFlags) != 0u ||
       property_requested(plan, XTBLOOM_COMPUTE_DIPOLE_MOMENTS) !=
-          ((plan.result_flags & static_cast<std::uint32_t>(XTBLOOM_RESULT_DIPOLE_MOMENTS)) != 0u)) {
+          ((plan.result_flags & static_cast<std::uint32_t>(XTBLOOM_RESULT_DIPOLE_MOMENTS)) != 0u) ||
+      property_requested(plan, XTBLOOM_COMPUTE_STRAIN_DERIVATIVES) !=
+          ((plan.result_flags & static_cast<std::uint32_t>(XTBLOOM_RESULT_STRAIN_DERIVATIVES)) !=
+           0u)) {
     return BridgeError::kInvalidFlags;
   }
 
@@ -343,6 +362,8 @@ __host__ __device__ BridgeError static_contract_error(
                           alignof(double)) ||
       !valid_input_buffer(input.dipole_moments, input.dipole_moment_elements,
                           extents.dipole_moments, alignof(double)) ||
+      !valid_input_buffer(input.strain_derivatives, input.strain_elements,
+                          extents.strain_derivatives, alignof(double)) ||
       input.batch_elements != extents.diagnostics ||
       !canonical(input.iterations, extents.diagnostics, alignof(std::int32_t)) ||
       !canonical(input.converged, extents.diagnostics, alignof(std::uint8_t)) ||
@@ -359,6 +380,8 @@ __host__ __device__ BridgeError static_contract_error(
                           extents.point_forces, alignof(double)) ||
       !valid_input_buffer(device_staging.dipole_moments, device_staging.dipole_moment_elements,
                           extents.dipole_moments, alignof(double)) ||
+      !valid_input_buffer(device_staging.strain_derivatives, device_staging.strain_elements,
+                          extents.strain_derivatives, alignof(double)) ||
       device_staging.batch_elements != extents.diagnostics ||
       !canonical(device_staging.iterations, extents.diagnostics, alignof(std::int32_t)) ||
       !canonical(device_staging.converged, extents.diagnostics, alignof(std::uint8_t)) ||
@@ -380,6 +403,9 @@ __host__ __device__ BridgeError static_contract_error(
       valid_destination(destinations.dipole_moments, staging.dipole_moments, extents.dipole_moments,
                         property_requested(plan, XTBLOOM_COMPUTE_DIPOLE_MOMENTS),
                         alignof(double)) &&
+      valid_destination(
+          destinations.strain_derivatives, staging.strain_derivatives, extents.strain_derivatives,
+          property_requested(plan, XTBLOOM_COMPUTE_STRAIN_DERIVATIVES), alignof(double)) &&
       valid_destination(destinations.iterations, staging.iterations, extents.diagnostics, true,
                         alignof(std::int32_t)) &&
       valid_destination(destinations.converged, staging.converged, extents.diagnostics, true,
@@ -482,6 +508,8 @@ __global__ void prepare_public_results_kernel(Gfn2PublicResultBridgeDevicePlan p
   copy_flat(input.atomic_charges, device_staging.atomic_charges, extents.atomic_charges);
   copy_flat(input.point_forces, device_staging.point_forces, extents.point_forces);
   copy_flat(input.dipole_moments, device_staging.dipole_moments, extents.dipole_moments);
+  copy_flat(input.strain_derivatives, device_staging.strain_derivatives,
+            extents.strain_derivatives);
   copy_flat(input.iterations, device_staging.iterations, extents.diagnostics);
   copy_flat(input.converged, device_staging.converged, extents.diagnostics);
   copy_flat(input.system_statuses, device_staging.system_statuses, extents.diagnostics);
@@ -508,6 +536,8 @@ __global__ void commit_public_results_kernel(Gfn2PublicResultBridgeDevicePlan pl
   commit_flat(device_staging.atomic_charges, destinations.atomic_charges, extents.atomic_charges);
   commit_flat(device_staging.point_forces, destinations.point_forces, extents.point_forces);
   commit_flat(device_staging.dipole_moments, destinations.dipole_moments, extents.dipole_moments);
+  commit_flat(device_staging.strain_derivatives, destinations.strain_derivatives,
+              extents.strain_derivatives);
   commit_flat(device_staging.iterations, destinations.iterations, extents.diagnostics);
   commit_flat(device_staging.converged, destinations.converged, extents.diagnostics);
   commit_flat(device_staging.system_statuses, destinations.system_statuses, extents.diagnostics);
@@ -523,6 +553,7 @@ int copy_block_count(const Gfn2PublicResultBridgeDevicePlan& plan) noexcept {
   if (extents.atomic_charges > maximum) maximum = extents.atomic_charges;
   if (extents.point_forces > maximum) maximum = extents.point_forces;
   if (extents.dipole_moments > maximum) maximum = extents.dipole_moments;
+  if (extents.strain_derivatives > maximum) maximum = extents.strain_derivatives;
   if (extents.diagnostics > maximum) maximum = extents.diagnostics;
   const std::int64_t blocks =
       maximum / kThreadsPerBlock + (maximum % kThreadsPerBlock == 0 ? 0 : 1);
@@ -563,6 +594,9 @@ bool valid_commit_binding(const Gfn2PublicResultBridgeDevicePlan& plan,
       (plan.result_flags & ~kKnownResultFlags) != 0u ||
       property_requested(plan, XTBLOOM_COMPUTE_DIPOLE_MOMENTS) !=
           ((plan.result_flags & static_cast<std::uint32_t>(XTBLOOM_RESULT_DIPOLE_MOMENTS)) != 0u) ||
+      property_requested(plan, XTBLOOM_COMPUTE_STRAIN_DERIVATIVES) !=
+          ((plan.result_flags & static_cast<std::uint32_t>(XTBLOOM_RESULT_STRAIN_DERIVATIVES)) !=
+           0u) ||
       device_staging.plan_token != plan.plan_token || destinations.plan_token != plan.plan_token ||
       diagnostics.plan_token != plan.plan_token || diagnostics.control_elements != 1 ||
       !canonical(diagnostics.control, 1, alignof(Gfn2PublicResultBridgeControl)) ||
@@ -577,6 +611,8 @@ bool valid_commit_binding(const Gfn2PublicResultBridgeDevicePlan& plan,
                           extents.point_forces, alignof(double)) ||
       !valid_input_buffer(device_staging.dipole_moments, device_staging.dipole_moment_elements,
                           extents.dipole_moments, alignof(double)) ||
+      !valid_input_buffer(device_staging.strain_derivatives, device_staging.strain_elements,
+                          extents.strain_derivatives, alignof(double)) ||
       device_staging.batch_elements != extents.diagnostics ||
       !canonical(device_staging.iterations, extents.diagnostics, alignof(std::int32_t)) ||
       !canonical(device_staging.converged, extents.diagnostics, alignof(std::uint8_t)) ||
@@ -596,6 +632,9 @@ bool valid_commit_binding(const Gfn2PublicResultBridgeDevicePlan& plan,
       !valid_commit_destination(destinations.dipole_moments, extents.dipole_moments,
                                 property_requested(plan, XTBLOOM_COMPUTE_DIPOLE_MOMENTS),
                                 alignof(double)) ||
+      !valid_commit_destination(destinations.strain_derivatives, extents.strain_derivatives,
+                                property_requested(plan, XTBLOOM_COMPUTE_STRAIN_DERIVATIVES),
+                                alignof(double)) ||
       !valid_commit_destination(destinations.iterations, extents.diagnostics, true,
                                 alignof(std::int32_t)) ||
       !valid_commit_destination(destinations.converged, extents.diagnostics, true,
@@ -605,8 +644,8 @@ bool valid_commit_binding(const Gfn2PublicResultBridgeDevicePlan& plan,
     return false;
   }
 
-  RangeList<9> reads;
-  RangeList<8> writes;
+  RangeList<10> reads;
+  RangeList<9> writes;
   const bool ranges_valid =
       reads.add(device_staging.energies, device_staging.energy_elements, sizeof(double)) &&
       reads.add(device_staging.qm_forces, device_staging.qm_force_elements, sizeof(double)) &&
@@ -614,6 +653,8 @@ bool valid_commit_binding(const Gfn2PublicResultBridgeDevicePlan& plan,
                 sizeof(double)) &&
       reads.add(device_staging.point_forces, device_staging.point_force_elements, sizeof(double)) &&
       reads.add(device_staging.dipole_moments, device_staging.dipole_moment_elements,
+                sizeof(double)) &&
+      reads.add(device_staging.strain_derivatives, device_staging.strain_elements,
                 sizeof(double)) &&
       reads.add(device_staging.iterations, device_staging.batch_elements, sizeof(std::int32_t)) &&
       reads.add(device_staging.converged, device_staging.batch_elements, sizeof(std::uint8_t)) &&
@@ -630,6 +671,8 @@ bool valid_commit_binding(const Gfn2PublicResultBridgeDevicePlan& plan,
                  sizeof(double)) &&
       writes.add(destinations.dipole_moments.device_data, destinations.dipole_moments.elements,
                  sizeof(double)) &&
+      writes.add(destinations.strain_derivatives.device_data,
+                 destinations.strain_derivatives.elements, sizeof(double)) &&
       writes.add(destinations.iterations.device_data, destinations.iterations.elements,
                  sizeof(std::int32_t)) &&
       writes.add(destinations.converged.device_data, destinations.converged.elements,
@@ -683,6 +726,10 @@ cudaError_t prepare_gfn2_public_results_cuda(
     if (status == cudaSuccess) {
       status = stage_host_buffer(device_staging.dipole_moments, destinations.dipole_moments,
                                  staging.dipole_moments, extents.dipole_moments, stream);
+    }
+    if (status == cudaSuccess) {
+      status = stage_host_buffer(device_staging.strain_derivatives, destinations.strain_derivatives,
+                                 staging.strain_derivatives, extents.strain_derivatives, stream);
     }
     if (status == cudaSuccess) {
       status = stage_host_buffer(device_staging.iterations, destinations.iterations,

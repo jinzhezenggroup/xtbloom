@@ -859,8 +859,12 @@ __global__ void native_d4_gradient_kernel(Gfn2NativePeriodicD4DeviceBatch batch,
     }
   }
 
-  /* ATM term.  This is intentionally the same lower-triangular label and
-   * translation order as the CPU periodic evaluator. */
+  /* ATM term uses neutral (q = 0) D4 reference weights, matching CPU
+   * add_periodic_d4_atm_gradient_cpu and native_d4_atm_kernel.  Rebuild
+   * weights without atomic charges before entering the lower-triangular
+   * triple traversal so the ATM gradients, strain, and CN adjoint match the
+   * charge-independent ATM energy. */
+  if (!prepare_weights(batch, workspace, system, false, system_errors, device_error)) return;
   for (std::int64_t first = atom_begin; first < atom_end; ++first) {
     for (std::int64_t second = atom_begin; second <= first; ++second) {
       for (std::int64_t third = atom_begin; third <= second; ++third) {
@@ -998,8 +1002,10 @@ __global__ void native_d4_gradient_kernel(Gfn2NativePeriodicD4DeviceBatch batch,
     for (int axis = 0; axis < 3; ++axis)
       gradients[atom * 3 + axis] += workspace.gradient[atom * 3 + axis];
   }
-  for (int component = 0; component < 9; ++component) {
-    strain_derivatives[system * 9 + component] += system_strain[component];
+  if (strain_derivatives != workspace.strain) {
+    for (int component = 0; component < 9; ++component) {
+      strain_derivatives[system * 9 + component] += system_strain[component];
+    }
   }
 }
 

@@ -109,7 +109,8 @@ cudaError_t add_gfn2_native_periodic_coordination_vjp_cuda(
     const Gfn2NativePeriodicShortRangeDeviceWorkspace& workspace, const double* dE_dcn,
     double* gradients, double* gradient_scratch, std::int64_t gradient_elements,
     std::uint32_t* sequence_active, std::uint32_t* system_errors, std::uint32_t* device_error,
-    cudaStream_t stream = nullptr) noexcept;
+    cudaStream_t stream = nullptr, double* strain_derivatives = nullptr,
+    double* strain_scratch = nullptr, std::int64_t strain_elements = 0) noexcept;
 
 }  // namespace xtbloom::detail::cuda
 

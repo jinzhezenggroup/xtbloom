@@ -21,7 +21,8 @@ constexpr std::uint32_t kKnownProperties =
     static_cast<std::uint32_t>(XTBLOOM_COMPUTE_FORCES) |
     static_cast<std::uint32_t>(XTBLOOM_COMPUTE_ATOMIC_CHARGES) |
     static_cast<std::uint32_t>(XTBLOOM_COMPUTE_POINT_CHARGE_FORCES) |
-    static_cast<std::uint32_t>(XTBLOOM_COMPUTE_DIPOLE_MOMENTS);
+    static_cast<std::uint32_t>(XTBLOOM_COMPUTE_DIPOLE_MOMENTS) |
+    static_cast<std::uint32_t>(XTBLOOM_COMPUTE_STRAIN_DERIVATIVES);
 
 using PlanError = Gfn2InferencePublicationPlanError;
 using SystemError = Gfn2InferencePublicationSystemError;
@@ -113,8 +114,10 @@ bool valid_binding(const Gfn2InferencePublicationDevicePlan& plan,
                    const Gfn2InferencePublicationDeviceDiagnostics& diagnostics) noexcept {
   std::int64_t atom_coordinates = 0;
   std::int64_t point_coordinates = 0;
+  std::int64_t strain_components = 0;
   if (!checked_multiply(plan.total_atoms, 3, atom_coordinates) ||
-      !checked_multiply(plan.total_point_charges, 3, point_coordinates)) {
+      !checked_multiply(plan.total_point_charges, 3, point_coordinates) ||
+      !checked_multiply(plan.batch_size, 9, strain_components)) {
     return false;
   }
   const bool energy = property_requested(plan, XTBLOOM_COMPUTE_ENERGY);
@@ -122,6 +125,7 @@ bool valid_binding(const Gfn2InferencePublicationDevicePlan& plan,
   const bool charges = property_requested(plan, XTBLOOM_COMPUTE_ATOMIC_CHARGES);
   const bool point_forces = property_requested(plan, XTBLOOM_COMPUTE_POINT_CHARGE_FORCES);
   const bool dipoles = property_requested(plan, XTBLOOM_COMPUTE_DIPOLE_MOMENTS);
+  const bool strain = property_requested(plan, XTBLOOM_COMPUTE_STRAIN_DERIVATIVES);
   if (plan.abi_version != kGfn2InferencePublicationAbiVersion || plan.plan_token == 0u ||
       plan.requested_properties == 0u || (plan.requested_properties & ~kKnownProperties) != 0u ||
       plan.maximum_iterations == 0u ||
@@ -164,6 +168,8 @@ bool valid_binding(const Gfn2InferencePublicationDevicePlan& plan,
       input.position_elements != (dipoles ? atom_coordinates : 0) ||
       !canonical_pointer(input.atomic_dipoles, dipoles ? atom_coordinates : 0) ||
       input.atomic_dipole_elements != (dipoles ? atom_coordinates : 0) ||
+      !canonical_pointer(input.strain_derivatives, strain ? strain_components : 0) ||
+      input.strain_elements != (strain ? strain_components : 0) ||
       results.plan_token != plan.plan_token || results.batch_elements != plan.batch_size ||
       !canonical_pointer(results.energies, energy ? plan.batch_size : 0) ||
       results.energy_elements != (energy ? plan.batch_size : 0) ||
@@ -175,6 +181,8 @@ bool valid_binding(const Gfn2InferencePublicationDevicePlan& plan,
       results.point_force_elements != (point_forces ? point_coordinates : 0) ||
       !canonical_pointer(results.dipole_moments, dipoles ? 3 * plan.batch_size : 0) ||
       results.dipole_moment_elements != (dipoles ? 3 * plan.batch_size : 0) ||
+      !canonical_pointer(results.strain_derivatives, strain ? strain_components : 0) ||
+      results.strain_elements != (strain ? strain_components : 0) ||
       !aligned(results.iterations, alignof(std::int32_t)) ||
       !aligned(results.converged, alignof(std::uint8_t)) ||
       !aligned(results.system_statuses, alignof(xtbloom_status_t)) ||
@@ -188,8 +196,8 @@ bool valid_binding(const Gfn2InferencePublicationDevicePlan& plan,
     return false;
   }
 
-  RangeList<28> reads;
-  RangeList<14> writes;
+  RangeList<29> reads;
+  RangeList<15> writes;
   const bool ranges_valid =
       reads.add(plan.atom_offsets, plan.batch_size + 1) &&
       reads.add(plan.point_charge_offsets,
@@ -210,11 +218,13 @@ bool valid_binding(const Gfn2InferencePublicationDevicePlan& plan,
       reads.add(input.execution_plan_error, 1) &&
       reads.add(input.positions, dipoles ? atom_coordinates : 0) &&
       reads.add(input.atomic_dipoles, dipoles ? atom_coordinates : 0) &&
+      reads.add(input.strain_derivatives, strain ? strain_components : 0) &&
       writes.add(results.energies, energy ? plan.batch_size : 0) &&
       writes.add(results.qm_forces, forces ? atom_coordinates : 0) &&
       writes.add(results.atomic_charges, charges ? plan.total_atoms : 0) &&
       writes.add(results.point_forces, point_forces ? point_coordinates : 0) &&
       writes.add(results.dipole_moments, dipoles ? 3 * plan.batch_size : 0) &&
+      writes.add(results.strain_derivatives, strain ? strain_components : 0) &&
       writes.add(results.iterations, plan.batch_size) &&
       writes.add(results.converged, plan.batch_size) &&
       writes.add(results.system_statuses, plan.batch_size) &&
@@ -352,6 +362,7 @@ __global__ void publish_inference_results_kernel(
   const bool charges = (plan.requested_properties & XTBLOOM_COMPUTE_ATOMIC_CHARGES) != 0u;
   const bool point_forces = (plan.requested_properties & XTBLOOM_COMPUTE_POINT_CHARGE_FORCES) != 0u;
   const bool dipoles = (plan.requested_properties & XTBLOOM_COMPUTE_DIPOLE_MOMENTS) != 0u;
+  const bool strain = (plan.requested_properties & XTBLOOM_COMPUTE_STRAIN_DERIVATIVES) != 0u;
   const std::int64_t atom_begin = plan.atom_offsets[system];
   const std::int64_t atom_end = plan.atom_offsets[system + 1];
   const std::int64_t point_begin =
@@ -396,6 +407,11 @@ __global__ void publish_inference_results_kernel(
       molecular_dipole[component] = sum;
       if (!isfinite(sum)) atomicExch(&finite_results, 0);
     }
+    if (strain && threadIdx.x < 9) {
+      if (!isfinite(input.strain_derivatives[9 * system + threadIdx.x])) {
+        atomicExch(&finite_results, 0);
+      }
+    }
   }
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -431,6 +447,11 @@ __global__ void publish_inference_results_kernel(
   if (dipoles && threadIdx.x < 3) {
     results.dipole_moments[3 * system + threadIdx.x] =
         publish_success ? molecular_dipole[threadIdx.x] : failed_value;
+  }
+  if (strain && threadIdx.x < 9) {
+    const std::int64_t element = 9 * system + threadIdx.x;
+    results.strain_derivatives[element] =
+        publish_success ? input.strain_derivatives[element] : failed_value;
   }
   if (threadIdx.x == 0) {
     results.iterations[system] = public_iterations;

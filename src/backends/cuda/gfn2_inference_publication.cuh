@@ -105,6 +105,9 @@ struct Gfn2InferencePublicationDeviceInput {
   std::int64_t position_elements = 0;
   const double* atomic_dipoles = nullptr;
   std::int64_t atomic_dipole_elements = 0;
+  /* Nine row-major symmetric strain derivatives per system, in Hartree. */
+  const double* strain_derivatives = nullptr;
+  std::int64_t strain_elements = 0;
 };
 
 /* Stable internal results later bridged to host or CUDA C-API buffers by #114. */
@@ -127,6 +130,9 @@ struct Gfn2InferencePublicationDeviceResults {
   /* Three molecular Cartesian components per system, in atomic units. */
   double* dipole_moments = nullptr;
   std::int64_t dipole_moment_elements = 0;
+  /* Nine row-major symmetric strain derivatives per system, in Hartree. */
+  double* strain_derivatives = nullptr;
+  std::int64_t strain_elements = 0;
 };
 
 struct Gfn2InferencePublicationDeviceWorkspace {

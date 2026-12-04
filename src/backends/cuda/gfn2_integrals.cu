@@ -1702,6 +1702,16 @@ __global__ void integral_force_numerical_preflight_kernel(
       }
     }
   }
+  if (tile == 0 && output.strain_derivatives != nullptr && threadIdx.x < 9) {
+    const std::int64_t component = system * 9 + threadIdx.x;
+    const double strain_seed = output.strain_derivatives[component];
+    if (!isfinite(strain_seed)) {
+      record_system_error(system_errors, system, device_error,
+                          Gfn2IntegralDeviceError::kNonfiniteGradientSeed);
+    } else {
+      workspace.strain_scratch[component] = strain_seed;
+    }
+  }
   for (std::int64_t primitive = primitive_begin + tile * blockDim.x + threadIdx.x;
        primitive < primitive_end; primitive += stride) {
     if (!(batch.primitive_exponents[primitive] > 0.0) ||
@@ -2428,11 +2438,13 @@ __global__ void native_periodic_integral_force_kernel(
     const std::int64_t translation_begin = periodic.translation_offsets[system];
     const std::int64_t translation_end = periodic.translation_offsets[system + 1];
     if (translation_begin < 0 || translation_end <= translation_begin ||
-        translation_end > periodic.translation_elements || image_slot < 0 ||
-        image_slot >= translation_end - translation_begin) {
+        translation_end > periodic.translation_elements || image_slot < 0) {
       record_system_error(system_errors, system, device_error,
                           Gfn2IntegralDeviceError::kInvalidOffsets);
       return;
+    }
+    if (image_slot >= translation_end - translation_begin) {
+      return;  // rectangular queue padding for ragged translation counts
     }
     const auto translation = periodic.translations[translation_begin + image_slot];
     for (int coordinate = 0; coordinate < 3; ++coordinate) {
@@ -2701,6 +2713,20 @@ __global__ void native_periodic_integral_force_kernel(
           }
         }
       }
+      /* Image-pair strain includes same-atom periodic images (T != 0), whereas
+       * onsite blocks have vector == 0 and contribute zero cell derivative. */
+      if (image_task && workspace.strain_scratch != nullptr) {
+        for (int row = 0; row < 3; ++row) {
+          for (int column = 0; column < 3; ++column) {
+            if (!force_add_atomic(workspace.strain_scratch + system * 9 + row * 3 + column,
+                                  derivative[row] * vector[column])) {
+              record_system_error(system_errors, system, device_error,
+                                  Gfn2IntegralDeviceError::kNonfiniteGradientArithmetic);
+              return;
+            }
+          }
+        }
+      }
     }
   }
 }
@@ -2726,6 +2752,10 @@ __global__ void publish_integral_force_kernel(Gfn2IntegralDeviceBatch batch,
       output.gradients[atom * 3 + coordinate] = workspace.gradient_scratch[atom * 3 + coordinate];
     }
   }
+  if (tile == 0 && output.strain_derivatives != nullptr && threadIdx.x < 9) {
+    const std::int64_t component = system * 9 + threadIdx.x;
+    output.strain_derivatives[component] = workspace.strain_scratch[component];
+  }
 }
 
 cudaError_t validate_integral_force_descriptors(
@@ -2748,6 +2778,12 @@ cudaError_t validate_integral_force_descriptors(
       periodic.translation_offset_elements == 0 && periodic.translation_elements == 0 &&
       periodic.max_translations_per_system == 0 && periodic.realspace_cutoff == 0.0 &&
       periodic.translation_offsets == nullptr && periodic.translations == nullptr;
+  const bool strain_enabled = output.strain_derivatives != nullptr || output.strain_elements != 0 ||
+                              workspace.strain_scratch != nullptr || workspace.strain_elements != 0;
+  const std::int64_t strain_elements =
+      (strain_enabled && batch.batch_size > 0 && batch.batch_size <= kMaximumInt64 / 9)
+          ? batch.batch_size * 9
+          : 0;
   const std::int64_t dipoles =
       multipoles_enabled ? batch.total_matrix_elements * kGfn2IntegralDipoleComponents : 0;
   const std::int64_t quadrupoles =
@@ -2755,6 +2791,11 @@ cudaError_t validate_integral_force_descriptors(
   if (status != cudaSuccess || activity.plan_token != batch.plan_token ||
       input.plan_token != batch.plan_token || output.plan_token != batch.plan_token ||
       workspace.plan_token != batch.plan_token || activity.batch_elements != batch.batch_size ||
+      (strain_enabled &&
+       (!native_enabled || batch.batch_size > kMaximumInt64 / 9 ||
+        output.strain_elements < strain_elements || workspace.strain_elements < strain_elements ||
+        !is_aligned(output.strain_derivatives, alignof(double)) ||
+        !is_aligned(workspace.strain_scratch, alignof(double)))) ||
       input.position_elements < coordinates ||
       input.overlap_adjoint_elements < batch.total_matrix_elements ||
       input.dipole_adjoint_elements < dipoles || input.quadrupole_adjoint_elements < quadrupoles ||
@@ -2801,7 +2842,7 @@ cudaError_t validate_integral_force_descriptors(
   const bool compact = batch.use_compact_tasks != 0u;
   if (compact) *grid_blocks = static_cast<unsigned int>(batch.force_generic_task_count);
   std::array<MemoryRange, 29> reads;
-  std::array<MemoryRange, 5> writes;
+  std::array<MemoryRange, 7> writes;
   if (!make_range(batch.atom_offsets, batch.atom_offset_count, sizeof(*batch.atom_offsets),
                   &reads[0]) ||
       !make_range(batch.batch_shell_offsets, batch.batch_shell_offset_count,
@@ -2866,6 +2907,10 @@ cudaError_t validate_integral_force_descriptors(
       !make_range(workspace.sequence_active, 1, sizeof(*workspace.sequence_active), &writes[2]) ||
       !make_range(system_errors, batch.batch_size, sizeof(*system_errors), &writes[3]) ||
       !make_range(device_error, 1, sizeof(*device_error), &writes[4]) ||
+      !make_range(output.strain_derivatives, strain_enabled ? strain_elements : 0,
+                  sizeof(*output.strain_derivatives), &writes[5]) ||
+      !make_range(workspace.strain_scratch, strain_enabled ? strain_elements : 0,
+                  sizeof(*workspace.strain_scratch), &writes[6]) ||
       !writes_are_disjoint(reads, writes)) {
     return cudaErrorInvalidValue;
   }

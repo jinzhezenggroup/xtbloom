@@ -87,6 +87,8 @@ struct Gfn2PublicResultBridgeDeviceInput {
 
   const double* dipole_moments = nullptr;
   std::int64_t dipole_moment_elements = 0;
+  const double* strain_derivatives = nullptr;
+  std::int64_t strain_elements = 0;
 };
 
 /*
@@ -113,6 +115,8 @@ struct Gfn2PublicResultBridgeDeviceStaging {
 
   double* dipole_moments = nullptr;
   std::int64_t dipole_moment_elements = 0;
+  double* strain_derivatives = nullptr;
+  std::int64_t strain_elements = 0;
 };
 
 /*
@@ -136,6 +140,7 @@ struct Gfn2PublicResultBridgeDeviceDestinations {
   Gfn2PublicResultBridgeDestination system_statuses{};
   std::uint64_t plan_token = 0u;
   Gfn2PublicResultBridgeDestination dipole_moments{};
+  Gfn2PublicResultBridgeDestination strain_derivatives{};
 };
 
 struct Gfn2PublicResultBridgeHostBuffer {
@@ -161,6 +166,7 @@ struct Gfn2PublicResultBridgeHostStaging {
   std::uint32_t* pending_result_flags = nullptr;
   std::uint64_t plan_token = 0u;
   Gfn2PublicResultBridgeHostBuffer dipole_moments{};
+  Gfn2PublicResultBridgeHostBuffer strain_derivatives{};
 };
 
 /* One device-produced record is downloaded after all requested host results. */

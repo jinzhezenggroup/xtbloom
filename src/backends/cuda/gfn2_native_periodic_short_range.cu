@@ -413,7 +413,8 @@ __global__ void capture_native_coordination_sequence_kernel(const std::uint32_t*
 __global__ void native_periodic_coordination_vjp_kernel(
     Gfn2NativePeriodicShortRangeDeviceBatch batch,
     Gfn2NativePeriodicShortRangeDeviceWorkspace workspace, const double* dE_dcn, double* gradients,
-    double* gradient_scratch, const std::uint32_t* sequence_active, std::uint32_t* system_errors,
+    double* gradient_scratch, double* strain_derivatives, double* strain_scratch,
+    const std::uint32_t* sequence_active, std::uint32_t* system_errors,
     std::uint32_t* device_error) {
   const std::int64_t system = static_cast<std::int64_t>(blockIdx.x);
   if (system >= batch.topology.batch_size ||
@@ -458,6 +459,12 @@ __global__ void native_periodic_coordination_vjp_kernel(
         !isfinite(batch.covalent_radii[atom]) || !(batch.covalent_radii[atom] > 0.0) ||
         !isfinite(dE_dcn[atom]) || !isfinite(gradients[atom * 3]) ||
         !isfinite(gradients[atom * 3 + 1]) || !isfinite(gradients[atom * 3 + 2])) {
+      record_system_error(system_errors, system, DeviceError::kNonfiniteArithmetic);
+      atomicExch(&valid, 0);
+    }
+  }
+  if (strain_derivatives != nullptr && threadIdx.x < 9) {
+    if (!isfinite(strain_derivatives[system * 9 + threadIdx.x])) {
       record_system_error(system_errors, system, DeviceError::kNonfiniteArithmetic);
       atomicExch(&valid, 0);
     }
@@ -519,12 +526,76 @@ __global__ void native_periodic_coordination_vjp_kernel(
       atomicExch(&valid, 0);
     }
   }
+  /* Accumulate the cell strain derivative for the periodic CN VJP in the exact
+   * lower-triangular unique-pair order used by CPU coordination.cpp, including
+   * self-image pairs (first == second, T != 0) whose Cartesian forces cancel
+   * but whose affine cell derivative does not. */
+  if (strain_derivatives != nullptr && threadIdx.x == 0) {
+    double strain[9] = {};
+    bool strain_valid = true;
+    for (std::int64_t first = atom_begin; first < atom_end && strain_valid; ++first) {
+      const double* const center = workspace.wrapped_positions + first * 3;
+      const double first_radius = batch.covalent_radii[first];
+      for (std::int64_t second = atom_begin; second <= first && strain_valid; ++second) {
+        const double* const image = workspace.wrapped_positions + second * 3;
+        const double pair_radius = first_radius + batch.covalent_radii[second];
+        const double adjoint = dE_dcn[first] + (first == second ? 0.0 : dE_dcn[second]);
+        for (std::int64_t translation_index = translation_begin;
+             translation_index < translation_end; ++translation_index) {
+          const auto& translation = batch.topology.translations[translation_index];
+          if (first == second && is_origin(translation)) continue;
+          double displacement[3]{};
+          double distance_squared = 0.0;
+          if (!image_displacement(center, image, translation, displacement, distance_squared)) {
+            continue;
+          }
+          if (distance_squared < kMinimumDistanceSquared) {
+            record_system_error(system_errors, system, DeviceError::kCoincidentImage);
+            strain_valid = false;
+            break;
+          }
+          double derivative_over_distance = 0.0;
+          if (!coordination_pair_derivative_over_distance(sqrt(distance_squared), pair_radius,
+                                                          derivative_over_distance)) {
+            record_system_error(system_errors, system, DeviceError::kNonfiniteArithmetic);
+            strain_valid = false;
+            break;
+          }
+          const double scale = -adjoint * derivative_over_distance;
+          if (!isfinite(scale)) {
+            record_system_error(system_errors, system, DeviceError::kNonfiniteArithmetic);
+            strain_valid = false;
+            break;
+          }
+          for (int row = 0; row < 3; ++row) {
+            const double first_gradient = scale * displacement[row];
+            for (int column = 0; column < 3; ++column) {
+              strain[row * 3 + column] += first_gradient * (-displacement[column]);
+            }
+          }
+        }
+      }
+    }
+    for (int component = 0; component < 9; ++component) {
+      const double updated = strain_derivatives[system * 9 + component] + strain[component];
+      if (!strain_valid || !isfinite(strain[component]) || !isfinite(updated)) {
+        record_system_error(system_errors, system, DeviceError::kNonfiniteArithmetic);
+        atomicExch(&valid, 0);
+        break;
+      }
+      strain_scratch[system * 9 + component] = updated;
+    }
+  }
   __syncthreads();
   if (valid == 0 || !system_is_valid(system_errors, system)) return;
   for (std::int64_t atom = atom_begin + threadIdx.x; atom < atom_end; atom += blockDim.x) {
     gradients[atom * 3] = gradient_scratch[atom * 3];
     gradients[atom * 3 + 1] = gradient_scratch[atom * 3 + 1];
     gradients[atom * 3 + 2] = gradient_scratch[atom * 3 + 2];
+  }
+  if (strain_derivatives != nullptr && threadIdx.x < 9) {
+    const std::int64_t component = system * 9 + threadIdx.x;
+    strain_derivatives[component] = strain_scratch[component];
   }
 }
 
@@ -677,9 +748,13 @@ cudaError_t add_gfn2_native_periodic_coordination_vjp_cuda(
     const Gfn2NativePeriodicShortRangeDeviceWorkspace& workspace, const double* dE_dcn,
     double* gradients, double* gradient_scratch, std::int64_t gradient_elements,
     std::uint32_t* sequence_active, std::uint32_t* system_errors, std::uint32_t* device_error,
-    cudaStream_t stream) noexcept {
+    cudaStream_t stream, double* strain_derivatives, double* strain_scratch,
+    std::int64_t strain_elements) noexcept {
   const auto& topology = batch.topology;
   std::int64_t coordinate_elements = 0;
+  std::int64_t expected_strain_elements = 0;
+  const bool strain_enabled =
+      strain_derivatives != nullptr || strain_scratch != nullptr || strain_elements != 0;
   if (topology.batch_size <= 0 || topology.total_atoms < 0 || topology.total_translations <= 0 ||
       topology.batch_size > std::numeric_limits<unsigned int>::max() ||
       topology.atom_offset_count != topology.batch_size + 1 ||
@@ -696,6 +771,9 @@ cudaError_t add_gfn2_native_periodic_coordination_vjp_cuda(
       gradient_scratch == nullptr || sequence_active == nullptr || system_errors == nullptr ||
       device_error == nullptr || !checked_multiply(topology.total_atoms, 3, &coordinate_elements) ||
       batch.position_elements != coordinate_elements ||
+      (strain_enabled && (!checked_multiply(topology.batch_size, 9, &expected_strain_elements) ||
+                          strain_elements != expected_strain_elements ||
+                          strain_derivatives == nullptr || strain_scratch == nullptr)) ||
       (batch.active_mask == nullptr ? batch.active_mask_elements != 0
                                     : batch.active_mask_elements != topology.batch_size)) {
     return cudaErrorInvalidValue;
@@ -717,20 +795,32 @@ cudaError_t add_gfn2_native_periodic_coordination_vjp_cuda(
       !make_range(gradients, gradient_elements, &ranges[10])) {
     return cudaErrorInvalidValue;
   }
-  AddressRange scratch_range{}, sequence_range{}, errors_range{}, device_error_range{};
+  AddressRange scratch_range{}, strain_range{}, strain_scratch_range{}, sequence_range{},
+      errors_range{}, device_error_range{};
   if (!make_range(gradient_scratch, gradient_elements, &scratch_range) ||
+      !make_range(strain_derivatives, strain_enabled ? expected_strain_elements : 0,
+                  &strain_range) ||
+      !make_range(strain_scratch, strain_enabled ? expected_strain_elements : 0,
+                  &strain_scratch_range) ||
       !make_range(sequence_active, 1, &sequence_range) ||
       !make_range(system_errors, topology.batch_size, &errors_range) ||
       !make_range(device_error, 1, &device_error_range)) {
     return cudaErrorInvalidValue;
   }
   for (std::size_t read = 0u; read < ranges.size(); ++read) {
-    if (overlaps(ranges[read], scratch_range) || overlaps(ranges[read], sequence_range) ||
+    if (overlaps(ranges[read], scratch_range) || overlaps(ranges[read], strain_range) ||
+        overlaps(ranges[read], strain_scratch_range) || overlaps(ranges[read], sequence_range) ||
         overlaps(ranges[read], errors_range) || overlaps(ranges[read], device_error_range)) {
       return cudaErrorInvalidValue;
     }
   }
   if (overlaps(gradients == nullptr ? AddressRange{} : ranges[10], scratch_range) ||
+      overlaps(scratch_range, strain_range) || overlaps(scratch_range, strain_scratch_range) ||
+      overlaps(strain_range, strain_scratch_range) || overlaps(strain_range, sequence_range) ||
+      overlaps(strain_range, errors_range) || overlaps(strain_range, device_error_range) ||
+      overlaps(strain_scratch_range, sequence_range) ||
+      overlaps(strain_scratch_range, errors_range) ||
+      overlaps(strain_scratch_range, device_error_range) ||
       overlaps(errors_range, device_error_range) || overlaps(sequence_range, errors_range) ||
       overlaps(sequence_range, device_error_range) || overlaps(scratch_range, errors_range) ||
       overlaps(scratch_range, device_error_range)) {
@@ -742,8 +832,8 @@ cudaError_t add_gfn2_native_periodic_coordination_vjp_cuda(
   if (status != cudaSuccess) return status;
   native_periodic_coordination_vjp_kernel<<<static_cast<unsigned int>(topology.batch_size),
                                             kThreadsPerBlock, 0, stream>>>(
-      batch, workspace, dE_dcn, gradients, gradient_scratch, sequence_active, system_errors,
-      device_error);
+      batch, workspace, dE_dcn, gradients, gradient_scratch, strain_derivatives, strain_scratch,
+      sequence_active, system_errors, device_error);
   return cudaGetLastError();
 }
 

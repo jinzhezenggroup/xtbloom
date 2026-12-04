@@ -258,6 +258,15 @@ bool validate_common_descriptors(const Gfn2ClassicalForceDevicePlan& plan,
                                plan.native_ewald_batch.topology.plan_token != 0u ||
                                plan.native_multipole_batch.topology.plan_token != 0u;
   const bool native_d4 = native_periodic && needs_d4;
+  const bool strain_enabled = output.strain_derivatives != nullptr || output.strain_elements != 0 ||
+                              workspace.strain_scratch != nullptr || workspace.strain_elements != 0;
+  std::int64_t strain_elements = 0;
+  if (strain_enabled &&
+      (!native_periodic || !checked_product(plan.batch_size, 9, &strain_elements) ||
+       output.strain_elements < strain_elements || workspace.strain_elements < strain_elements ||
+       !aligned_pointer(output.strain_derivatives) || !aligned_pointer(workspace.strain_scratch))) {
+    return false;
+  }
 
   if (native_periodic) {
     /* Native XYZ terms are a GFN2-only post-SCC family.  All three batches
@@ -441,9 +450,13 @@ bool validate_common_descriptors(const Gfn2ClassicalForceDevicePlan& plan,
    * d4_workspace.system_errors is the documented exact projection of
    * primitive_system_errors, so that range is represented only once.
    */
-  std::array<AddressRange, 80> writes{};
+  std::array<AddressRange, 84> writes{};
   std::size_t write_count = 0u;
   if (!append_range(writes, &write_count, output.forces, plan.total_atoms * 3) ||
+      !append_range(writes, &write_count, output.strain_derivatives,
+                    strain_enabled ? strain_elements : 0) ||
+      !append_range(writes, &write_count, workspace.strain_scratch,
+                    strain_enabled ? strain_elements : 0) ||
       !append_range(writes, &write_count, workspace.gradient_scratch, plan.total_atoms * 3) ||
       !append_range(writes, &write_count, workspace.force_scratch, plan.total_atoms * 3) ||
       !append_range(writes, &write_count, workspace.coordination_adjoints, plan.total_atoms) ||
@@ -538,25 +551,22 @@ bool validate_common_descriptors(const Gfn2ClassicalForceDevicePlan& plan,
         !append_range(writes, &write_count, mp.strain, mp.strain_elements) ||
         !append_range(writes, &write_count, mp.coordination_adjoint,
                       mp.coordination_adjoint_elements)) {
-      {
+      return false;
+    }
+    if (native_d4) {
+      const auto& d4 = workspace.native_d4_workspace;
+      if (!append_range(writes, &write_count, d4.wrapped_positions, d4.wrapped_position_elements) ||
+          !append_range(writes, &write_count, d4.weights, d4.weight_elements) ||
+          !append_range(writes, &write_count, d4.weight_cn_derivatives, d4.weight_elements) ||
+          !append_range(writes, &write_count, d4.weight_charge_derivatives, d4.weight_elements) ||
+          !append_range(writes, &write_count, d4.coordination, d4.coordination_elements) ||
+          !append_range(writes, &write_count, d4.atom_energy, d4.atom_energy_elements) ||
+          !append_range(writes, &write_count, d4.atom_potential, d4.atom_potential_elements) ||
+          !append_range(writes, &write_count, d4.gradient, d4.gradient_elements) ||
+          !append_range(writes, &write_count, d4.strain, d4.strain_elements) ||
+          !append_range(writes, &write_count, d4.coordination_adjoint,
+                        d4.coordination_adjoint_elements)) {
         return false;
-      }
-      if (native_d4) {
-        const auto& d4 = workspace.native_d4_workspace;
-        if (!append_range(writes, &write_count, d4.wrapped_positions,
-                          d4.wrapped_position_elements) ||
-            !append_range(writes, &write_count, d4.weights, d4.weight_elements) ||
-            !append_range(writes, &write_count, d4.weight_cn_derivatives, d4.weight_elements) ||
-            !append_range(writes, &write_count, d4.weight_charge_derivatives, d4.weight_elements) ||
-            !append_range(writes, &write_count, d4.coordination, d4.coordination_elements) ||
-            !append_range(writes, &write_count, d4.atom_energy, d4.atom_energy_elements) ||
-            !append_range(writes, &write_count, d4.atom_potential, d4.atom_potential_elements) ||
-            !append_range(writes, &write_count, d4.gradient, d4.gradient_elements) ||
-            !append_range(writes, &write_count, d4.strain, d4.strain_elements) ||
-            !append_range(writes, &write_count, d4.coordination_adjoint,
-                          d4.coordination_adjoint_elements)) {
-          return false;
-        }
       }
     }
   }
@@ -848,6 +858,16 @@ __global__ void gate_and_seed_kernel(Gfn2ClassicalForceDevicePlan plan,
                           Gfn2ClassicalForceDeviceError::kNonfiniteForceSeed);
     }
   }
+  if (output.strain_derivatives != nullptr && threadIdx.x < 9) {
+    const std::int64_t component = system * 9 + threadIdx.x;
+    const double seed = output.strain_derivatives[component];
+    if (!isfinite(seed)) {
+      record_system_error(system_errors, system, device_error,
+                          Gfn2ClassicalForceDeviceError::kNonfiniteForceSeed);
+    } else {
+      workspace.strain_scratch[component] = seed;
+    }
+  }
 }
 
 __device__ bool add_finite_atomic(double* target, double contribution) {
@@ -982,7 +1002,7 @@ __global__ void repulsion_gradient_kernel(Gfn2ClassicalForceDevicePlan plan,
 
 __global__ void add_native_periodic_gradients_kernel(Gfn2ClassicalForceDevicePlan plan,
                                                      Gfn2ClassicalForceDeviceWorkspace workspace,
-                                                     std::uint32_t* system_errors,
+                                                     int native_d4, std::uint32_t* system_errors,
                                                      std::uint32_t* device_error) {
   const std::int64_t system = static_cast<std::int64_t>(blockIdx.x);
   if (!system_is_selected(workspace, system_errors, system)) return;
@@ -1015,6 +1035,22 @@ __global__ void add_native_periodic_gradients_kernel(Gfn2ClassicalForceDevicePla
     if (!finite) {
       record_system_error(system_errors, system, device_error,
                           Gfn2ClassicalForceDeviceError::kNativeMultipoleFailure);
+    }
+  }
+  if (workspace.strain_scratch != nullptr && threadIdx.x < 9) {
+    const std::int64_t component = system * 9 + threadIdx.x;
+    double strain_delta = workspace.native_short_range_workspace.repulsion_strain[component] +
+                          workspace.native_ewald_workspace.strain[component] +
+                          workspace.native_multipole_workspace.strain[component];
+    if (native_d4 != 0) {
+      strain_delta += workspace.native_d4_workspace.strain[component];
+    }
+    const double updated_strain = workspace.strain_scratch[component] + strain_delta;
+    if (!isfinite(strain_delta) || !isfinite(updated_strain)) {
+      record_system_error(system_errors, system, device_error,
+                          Gfn2ClassicalForceDeviceError::kNativeMultipoleFailure);
+    } else {
+      workspace.strain_scratch[component] = updated_strain;
     }
   }
 }
@@ -1051,6 +1087,7 @@ __global__ void add_native_periodic_coordination_vjp_kernel(
     staged[atom * 3 + 1] = 0.0;
     staged[atom * 3 + 2] = 0.0;
   }
+  double staged_strain[9] = {};
   /* The short-range wrapped view belongs to the preprocessing transaction and
    * is not refreshed by this stationary force pass.  Multipole evaluation just
    * above performs the same canonical wrapping with the force geometry, so use
@@ -1132,6 +1169,14 @@ __global__ void add_native_periodic_coordination_vjp_kernel(
             staged[second * 3 + axis] -= contribution;
           }
         }
+        if (workspace.strain_scratch != nullptr) {
+          for (int row = 0; row < 3; ++row) {
+            const double first_gradient = scale * vector[row];
+            for (int column = 0; column < 3; ++column) {
+              staged_strain[row * 3 + column] += first_gradient * (-vector[column]);
+            }
+          }
+        }
       }
     }
   }
@@ -1154,6 +1199,18 @@ __global__ void add_native_periodic_coordination_vjp_kernel(
         return;
       }
       workspace.gradient_scratch[coordinate] = updated;
+    }
+  }
+  if (workspace.strain_scratch != nullptr) {
+    for (int component = 0; component < 9; ++component) {
+      const double updated =
+          workspace.strain_scratch[system * 9 + component] + staged_strain[component];
+      if (!isfinite(staged_strain[component]) || !isfinite(updated)) {
+        record_system_error(system_errors, system, device_error,
+                            Gfn2ClassicalForceDeviceError::kNativeMultipoleFailure);
+        return;
+      }
+      workspace.strain_scratch[system * 9 + component] = updated;
     }
   }
 }
@@ -1415,6 +1472,10 @@ __global__ void publish_force_kernel(Gfn2ClassicalForceDevicePlan plan,
     output.forces[coordinate + 1] = workspace.force_scratch[coordinate + 1];
     output.forces[coordinate + 2] = workspace.force_scratch[coordinate + 2];
   }
+  if (output.strain_derivatives != nullptr && threadIdx.x < 9) {
+    const std::int64_t component = system * 9 + threadIdx.x;
+    output.strain_derivatives[component] = workspace.strain_scratch[component];
+  }
 }
 
 cudaError_t check_launch() noexcept { return cudaPeekAtLastError(); }
@@ -1653,7 +1714,7 @@ static cudaError_t add_classical_forces_impl(
   if (native_periodic) {
     add_native_periodic_gradients_kernel<<<static_cast<unsigned int>(plan.batch_size),
                                            kThreadsPerBlock, 0, stream>>>(
-        plan, workspace, system_errors, device_error);
+        plan, workspace, native_d4 ? 1 : 0, system_errors, device_error);
     status = check_launch();
     if (status != cudaSuccess) return status;
     /* Native multipole radii depend on CN.  Contract that adjoint through the
