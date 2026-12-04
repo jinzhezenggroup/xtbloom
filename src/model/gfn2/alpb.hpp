@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "xtbloom/xtbloom.h"
 
@@ -29,6 +30,15 @@ struct AlpbPolarSettings {
   AlpbPolarModel model = AlpbPolarModel::kAlpb;
   AlpbBornKernel kernel = AlpbBornKernel::kP16;
   double dielectric_constant = 1.0;
+};
+
+/*
+ * Reusable caller-owned scratch for steady-state ALPB/GBSA polar potential and
+ * gradient evaluations. Reusing one workspace across SCC iterations or MD steps
+ * preserves transactional candidate staging without per-call heap allocations.
+ */
+struct AlpbPolarWorkspace {
+  std::vector<double> scratch;
 };
 
 /*
@@ -58,6 +68,11 @@ xtbloom_status_t build_alpb_polar_matrix_cpu(std::int64_t atom_count, const doub
  */
 xtbloom_status_t evaluate_alpb_polar_cpu(std::int64_t atom_count, const double* matrix,
                                          const double* atomic_charges, double* atomic_potentials,
+                                         double* energy, AlpbPolarWorkspace& workspace,
+                                         std::string& error);
+
+xtbloom_status_t evaluate_alpb_polar_cpu(std::int64_t atom_count, const double* matrix,
+                                         const double* atomic_charges, double* atomic_potentials,
                                          double* energy, std::string& error);
 
 /*
@@ -68,6 +83,12 @@ xtbloom_status_t evaluate_alpb_polar_cpu(std::int64_t atom_count, const double* 
  * derivative is undefined at exact atom coincidence, so this call rejects
  * that geometry even though the corresponding matrix elements remain finite.
  */
+xtbloom_status_t add_alpb_polar_gradient_cpu(std::int64_t atom_count, const double* positions,
+                                             const double* born_radii, const double* cavity_radii,
+                                             const double* atomic_charges,
+                                             const AlpbPolarSettings& settings, double* gradients,
+                                             AlpbPolarWorkspace& workspace, std::string& error);
+
 xtbloom_status_t add_alpb_polar_gradient_cpu(std::int64_t atom_count, const double* positions,
                                              const double* born_radii, const double* cavity_radii,
                                              const double* atomic_charges,

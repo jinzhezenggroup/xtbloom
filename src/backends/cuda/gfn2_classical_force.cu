@@ -233,7 +233,10 @@ bool validate_common_descriptors(const Gfn2ClassicalForceDevicePlan& plan,
         correction.total_pairs != plan.geometry_batch.total_pairs ||
         correction.plan_token != plan.plan_token || correction.atom_offsets != plan.atom_offsets ||
         correction.pair_offsets != plan.geometry_batch.pair_offsets ||
-        correction.covalent_radii != plan.geometry_batch.covalent_radii) {
+        correction.covalent_radii != plan.geometry_batch.covalent_radii ||
+        (correction.d3_table.elements != nullptr &&
+         (correction.atomic_numbers != plan.atomic_numbers ||
+          correction.atomic_number_elements != plan.total_atoms))) {
       return false;
     }
   } else if (plan.repulsion_sqrt_alpha != nullptr || plan.repulsion_effective_charge != nullptr ||
@@ -563,7 +566,7 @@ bool validate_common_descriptors(const Gfn2ClassicalForceDevicePlan& plan,
     }
   }
 
-  std::array<AddressRange, 80> reads{};
+  std::array<AddressRange, 90> reads{};
   std::size_t read_count = 0u;
   if (!append_range(reads, &read_count, plan.atom_offsets, plan.batch_size + 1) ||
       !append_range(reads, &read_count, plan.atomic_numbers, plan.total_atoms) ||
@@ -614,6 +617,7 @@ bool validate_common_descriptors(const Gfn2ClassicalForceDevicePlan& plan,
   }
   if (needs_gfn1_correction) {
     const auto& correction = plan.gfn1_correction;
+    const bool compact_d3 = correction.d3_table.elements != nullptr;
     if (!append_range(reads, &read_count, input.coordination_numbers, plan.total_atoms) ||
         !append_range(reads, &read_count, correction.pair_offsets,
                       correction.pair_offset_elements) ||
@@ -623,11 +627,6 @@ bool validate_common_descriptors(const Gfn2ClassicalForceDevicePlan& plan,
                       correction.reference_count_elements) ||
         !append_range(reads, &read_count, correction.reference_cn,
                       correction.reference_cn_elements) ||
-        !append_range(reads, &read_count, correction.reference_c6,
-                      correction.reference_c6_elements) ||
-        !append_range(reads, &read_count, correction.pair_rrij, correction.pair_rrij_elements) ||
-        !append_range(reads, &read_count, correction.pair_damping_radii,
-                      correction.pair_damping_radius_elements) ||
         !append_range(reads, &read_count, correction.halogen_scaled_radii,
                       correction.halogen_scaled_radius_elements) ||
         !append_range(reads, &read_count, correction.halogen_bond_strength,
@@ -635,7 +634,23 @@ bool validate_common_descriptors(const Gfn2ClassicalForceDevicePlan& plan,
         !append_range(reads, &read_count, correction.halogen_donor,
                       correction.halogen_donor_elements) ||
         !append_range(reads, &read_count, correction.halogen_acceptor,
-                      correction.halogen_acceptor_elements)) {
+                      correction.halogen_acceptor_elements) ||
+        (compact_d3 ? (!append_range(reads, &read_count, correction.atomic_numbers,
+                                     correction.atomic_number_elements) ||
+                       !append_range(reads, &read_count, correction.d3_table.elements,
+                                     correction.d3_table.element_count) ||
+                       !append_range(reads, &read_count, correction.d3_table.pairs,
+                                     correction.d3_table.pair_count) ||
+                       !append_range(reads, &read_count, correction.d3_table.reference_c6,
+                                     correction.d3_table.reference_c6_count) ||
+                       !append_range(reads, &read_count, correction.d3_table.r4r2,
+                                     correction.d3_table.element_count))
+                    : (!append_range(reads, &read_count, correction.reference_c6,
+                                     correction.reference_c6_elements) ||
+                       !append_range(reads, &read_count, correction.pair_rrij,
+                                     correction.pair_rrij_elements) ||
+                       !append_range(reads, &read_count, correction.pair_damping_radii,
+                                     correction.pair_damping_radius_elements)))) {
       return false;
     }
   }

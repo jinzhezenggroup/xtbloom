@@ -8,10 +8,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "backends/cuda/gfn1_classical_corrections.cuh"
+#include "backends/cuda/gfn1_d3_parameters.cuh"
+#include "data/parameters/gfn1.hpp"
+#include "data/parameters/gfn1_d3.hpp"
 
 namespace {
 
@@ -446,13 +450,272 @@ int test_synchronous_rejection_and_graph_replay() {
   return 0;
 }
 
+int test_compact_d3_table_matches_expanded_arrays_across_multi_warp_batch() {
+  namespace d3p = xtbloom::parameters::gfn1_d3;
+  namespace gfn1p = xtbloom::parameters::gfn1;
+  int device_id = 0;
+  CHECK(cudaGetDevice(&device_id) == cudaSuccess);
+
+  xtbloom::detail::cuda::Gfn1D3DeviceTable d3_table{};
+  std::string error;
+  CHECK(xtbloom::detail::ensure_cuda_gfn1_d3_parameters(device_id, d3_table, error));
+  const std::uint64_t uploads_after_first =
+      xtbloom::detail::cuda_gfn1_d3_parameter_upload_count(device_id);
+  CHECK(uploads_after_first >= 1u);
+  CHECK(xtbloom::detail::ensure_cuda_gfn1_d3_parameters(device_id, d3_table, error));
+  CHECK(xtbloom::detail::cuda_gfn1_d3_parameter_upload_count(device_id) == uploads_after_first);
+
+  /* Two molecules with 37 and 19 atoms (666 + 171 = 837 pairs) exercise
+   * multi-pass 32-lane warp loops across both atoms (>32) and pairs (>32),
+   * including multi-reference D3(BJ) elements and halogen donor/acceptor pairs. */
+  const std::vector<std::int64_t> atom_offsets{0, 37, 56};
+  const std::vector<std::int64_t> pair_offsets{0, 37 * 36 / 2, 37 * 36 / 2 + 19 * 18 / 2};
+  const std::size_t total_atoms = 56u;
+  const std::size_t total_pairs = static_cast<std::size_t>(pair_offsets.back());
+  const std::array<std::int32_t, 8> palette{6, 1, 7, 8, 9, 17, 35, 53};
+
+  std::vector<std::int32_t> atomic_numbers(total_atoms);
+  std::vector<double> covalent_radii(total_atoms);
+  std::vector<std::uint8_t> reference_counts(total_atoms);
+  std::vector<double> reference_cn(total_atoms * static_cast<std::size_t>(kGfn1D3MaximumReferences),
+                                   0.0);
+  std::vector<double> halogen_scaled_radii(total_atoms);
+  std::vector<double> halogen_strength(total_atoms);
+  std::vector<std::uint8_t> halogen_donor(total_atoms, 0u);
+  std::vector<std::uint8_t> halogen_acceptor(total_atoms, 0u);
+  std::vector<double> positions(3u * total_atoms);
+  std::vector<double> coordination(total_atoms);
+
+  for (std::size_t atom = 0u; atom < total_atoms; ++atom) {
+    const std::int32_t z = palette[(atom * 5u + 3u) % palette.size()];
+    const auto uz = static_cast<std::uint32_t>(z);
+    atomic_numbers[atom] = z;
+    const auto& elem_d3 = d3p::kElements[uz - 1u];
+    const auto* elem_gfn1 = gfn1p::find_element(uz);
+    CHECK(elem_gfn1 != nullptr);
+    covalent_radii[atom] = elem_gfn1->covalent_radius_bohr;
+    reference_counts[atom] = elem_d3.reference_count;
+    for (std::uint32_t ref = 0u; ref < elem_d3.reference_count; ++ref) {
+      reference_cn[atom * static_cast<std::size_t>(kGfn1D3MaximumReferences) + ref] =
+          d3p::reference_cn(uz, ref);
+    }
+    halogen_scaled_radii[atom] =
+        gfn1p::kGlobal.halogen_radius_scale * elem_gfn1->atomic_radius_bohr;
+    halogen_strength[atom] = elem_gfn1->xbond;
+    halogen_donor[atom] = (z == 17 || z == 35 || z == 53) ? 1u : 0u;
+    halogen_acceptor[atom] = (z == 7 || z == 8) ? 1u : 0u;
+
+    const double angle = 0.37 * static_cast<double>(atom);
+    const double radius = 3.2 + 0.18 * static_cast<double>(atom % 11u);
+    positions[3u * atom + 0u] = radius * std::cos(angle) + (atom >= 37u ? 25.0 : 0.0);
+    positions[3u * atom + 1u] = radius * std::sin(angle);
+    positions[3u * atom + 2u] = 0.45 * static_cast<double>(atom % 7u) - 1.3;
+    coordination[atom] = 0.8 + 0.25 * static_cast<double>(atom % 5u);
+  }
+
+  std::vector<double> reference_c6(
+      total_pairs * static_cast<std::size_t>(kGfn1D3ReferencePairStride), 0.0);
+  std::vector<double> pair_rrij(total_pairs, 0.0);
+  std::vector<double> pair_damping_radii(total_pairs, 0.0);
+  for (std::size_t sys = 0u; sys < 2u; ++sys) {
+    const std::size_t begin = static_cast<std::size_t>(atom_offsets[sys]);
+    const std::size_t end = static_cast<std::size_t>(atom_offsets[sys + 1u]);
+    const std::size_t sys_pair_base = static_cast<std::size_t>(pair_offsets[sys]);
+    for (std::size_t second = begin + 1u; second < end; ++second) {
+      const auto z_second = static_cast<std::uint32_t>(atomic_numbers[second]);
+      const auto& e_second = d3p::kElements[z_second - 1u];
+      const std::size_t local_second = second - begin;
+      for (std::size_t first = begin; first < second; ++first) {
+        const auto z_first = static_cast<std::uint32_t>(atomic_numbers[first]);
+        const auto& e_first = d3p::kElements[z_first - 1u];
+        const std::size_t local_first = first - begin;
+        const std::size_t packed =
+            sys_pair_base + local_second * (local_second - 1u) / 2u + local_first;
+        const double rrij = 3.0 * d3p::kR4R2[z_first - 1u] * d3p::kR4R2[z_second - 1u];
+        pair_rrij[packed] = rrij;
+        pair_damping_radii[packed] =
+            gfn1p::kGlobal.dispersion_a1 * std::sqrt(rrij) + gfn1p::kGlobal.dispersion_a2;
+        for (std::uint32_t ri = 0u; ri < e_first.reference_count; ++ri) {
+          for (std::uint32_t rj = 0u; rj < e_second.reference_count; ++rj) {
+            reference_c6[packed * static_cast<std::size_t>(kGfn1D3ReferencePairStride) +
+                         static_cast<std::size_t>(ri) *
+                             static_cast<std::size_t>(kGfn1D3MaximumReferences) +
+                         rj] = d3p::reference_c6(z_first, ri, z_second, rj);
+          }
+        }
+      }
+    }
+  }
+
+  DeviceBuffer<std::int64_t> d_atom_offsets(atom_offsets.size());
+  DeviceBuffer<std::int64_t> d_pair_offsets(pair_offsets.size());
+  DeviceBuffer<std::int32_t> d_atomic_numbers(atomic_numbers.size());
+  DeviceBuffer<double> d_covalent_radii(covalent_radii.size());
+  DeviceBuffer<std::uint8_t> d_reference_counts(reference_counts.size());
+  DeviceBuffer<double> d_reference_cn(reference_cn.size());
+  DeviceBuffer<double> d_reference_c6(reference_c6.size());
+  DeviceBuffer<double> d_pair_rrij(pair_rrij.size());
+  DeviceBuffer<double> d_pair_damping_radii(pair_damping_radii.size());
+  DeviceBuffer<double> d_halogen_scaled_radii(halogen_scaled_radii.size());
+  DeviceBuffer<double> d_halogen_strength(halogen_strength.size());
+  DeviceBuffer<std::uint8_t> d_halogen_donor(halogen_donor.size());
+  DeviceBuffer<std::uint8_t> d_halogen_acceptor(halogen_acceptor.size());
+  DeviceBuffer<double> d_positions(positions.size());
+  DeviceBuffer<double> d_coordination(coordination.size());
+  const std::vector<std::uint8_t> active{1u, 1u};
+  DeviceBuffer<std::uint8_t> d_active(active.size());
+
+  CHECK(d_atom_offsets.upload(atom_offsets) == cudaSuccess);
+  CHECK(d_pair_offsets.upload(pair_offsets) == cudaSuccess);
+  CHECK(d_atomic_numbers.upload(atomic_numbers) == cudaSuccess);
+  CHECK(d_covalent_radii.upload(covalent_radii) == cudaSuccess);
+  CHECK(d_reference_counts.upload(reference_counts) == cudaSuccess);
+  CHECK(d_reference_cn.upload(reference_cn) == cudaSuccess);
+  CHECK(d_reference_c6.upload(reference_c6) == cudaSuccess);
+  CHECK(d_pair_rrij.upload(pair_rrij) == cudaSuccess);
+  CHECK(d_pair_damping_radii.upload(pair_damping_radii) == cudaSuccess);
+  CHECK(d_halogen_scaled_radii.upload(halogen_scaled_radii) == cudaSuccess);
+  CHECK(d_halogen_strength.upload(halogen_strength) == cudaSuccess);
+  CHECK(d_halogen_donor.upload(halogen_donor) == cudaSuccess);
+  CHECK(d_halogen_acceptor.upload(halogen_acceptor) == cudaSuccess);
+  CHECK(d_positions.upload(positions) == cudaSuccess);
+  CHECK(d_coordination.upload(coordination) == cudaSuccess);
+  CHECK(d_active.upload(active) == cudaSuccess);
+
+  const std::vector<double> energy_seed{kEnergySeed0, kEnergySeed1};
+  const std::vector<double> gradient_seed(3u * total_atoms, kGradientSeed);
+  DeviceBuffer<double> d_energies_expanded(2u);
+  DeviceBuffer<double> d_gradients_expanded(3u * total_atoms);
+  DeviceBuffer<double> d_energies_compact(2u);
+  DeviceBuffer<double> d_gradients_compact(3u * total_atoms);
+  DeviceBuffer<double> d_weights(reference_cn.size());
+  DeviceBuffer<double> d_weight_derivatives(reference_cn.size());
+  DeviceBuffer<double> d_coordination_adjoints(total_atoms);
+  DeviceBuffer<std::int64_t> d_axis_neighbors(total_atoms);
+  DeviceBuffer<double> d_batch_scratch(2u);
+  DeviceBuffer<double> d_gradient_scratch(3u * total_atoms);
+  DeviceBuffer<std::uint32_t> d_system_errors(2u);
+  DeviceBuffer<std::uint32_t> d_plan_error(1u);
+
+  const Gfn1ClassicalCorrectionDeviceWorkspace workspace{
+      d_weights.get(),
+      d_weight_derivatives.get(),
+      d_coordination_adjoints.get(),
+      d_axis_neighbors.get(),
+      d_batch_scratch.get(),
+      d_gradient_scratch.get(),
+      kPlanToken,
+      static_cast<std::int64_t>(reference_cn.size()),
+      static_cast<std::int64_t>(reference_cn.size()),
+      static_cast<std::int64_t>(total_atoms),
+      static_cast<std::int64_t>(total_atoms),
+      2,
+      static_cast<std::int64_t>(3u * total_atoms)};
+
+  const Gfn1ClassicalCorrectionDevicePlan expanded_plan{
+      2,
+      static_cast<std::int64_t>(total_atoms),
+      static_cast<std::int64_t>(total_pairs),
+      kPlanToken,
+      d_atom_offsets.get(),
+      d_pair_offsets.get(),
+      d_covalent_radii.get(),
+      d_reference_counts.get(),
+      d_reference_cn.get(),
+      d_reference_c6.get(),
+      d_pair_rrij.get(),
+      d_pair_damping_radii.get(),
+      d_halogen_scaled_radii.get(),
+      d_halogen_strength.get(),
+      d_halogen_donor.get(),
+      d_halogen_acceptor.get(),
+      XtbModelFlavor::kGfn1,
+      3,
+      3,
+      static_cast<std::int64_t>(total_atoms),
+      static_cast<std::int64_t>(total_atoms),
+      static_cast<std::int64_t>(reference_cn.size()),
+      static_cast<std::int64_t>(reference_c6.size()),
+      static_cast<std::int64_t>(total_pairs),
+      static_cast<std::int64_t>(total_pairs),
+      static_cast<std::int64_t>(total_atoms),
+      static_cast<std::int64_t>(total_atoms),
+      static_cast<std::int64_t>(total_atoms),
+      static_cast<std::int64_t>(total_atoms)};
+
+  Gfn1ClassicalCorrectionDevicePlan compact_plan = expanded_plan;
+  compact_plan.reference_c6 = nullptr;
+  compact_plan.pair_rrij = nullptr;
+  compact_plan.pair_damping_radii = nullptr;
+  compact_plan.reference_c6_elements = 0;
+  compact_plan.pair_rrij_elements = 0;
+  compact_plan.pair_damping_radius_elements = 0;
+  compact_plan.atomic_numbers = d_atomic_numbers.get();
+  compact_plan.atomic_number_elements = static_cast<std::int64_t>(total_atoms);
+  compact_plan.d3_table = d3_table;
+
+  CHECK(d_energies_expanded.upload(energy_seed) == cudaSuccess);
+  CHECK(d_gradients_expanded.upload(gradient_seed) == cudaSuccess);
+  CHECK(cudaMemset(d_system_errors.get(), 0, 2u * sizeof(std::uint32_t)) == cudaSuccess);
+  CHECK(cudaMemset(d_plan_error.get(), 0, sizeof(std::uint32_t)) == cudaSuccess);
+  CHECK(add_gfn1_classical_corrections_cuda(
+            expanded_plan, d_positions.get(), d_coordination.get(), d_active.get(),
+            d_energies_expanded.get(), d_gradients_expanded.get(), workspace, d_system_errors.get(),
+            d_plan_error.get()) == cudaSuccess);
+  std::vector<double> expanded_energies;
+  std::vector<double> expanded_gradients;
+  std::vector<std::uint32_t> errors;
+  CHECK(d_energies_expanded.download(expanded_energies) == cudaSuccess);
+  CHECK(d_gradients_expanded.download(expanded_gradients) == cudaSuccess);
+  CHECK(d_system_errors.download(errors) == cudaSuccess);
+  CHECK(cudaDeviceSynchronize() == cudaSuccess);
+  CHECK(errors == std::vector<std::uint32_t>({0u, 0u}));
+
+  cudaStream_t stream = nullptr;
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t executable = nullptr;
+  CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess);
+  CHECK(d_energies_compact.upload(energy_seed, stream) == cudaSuccess);
+  CHECK(d_gradients_compact.upload(gradient_seed, stream) == cudaSuccess);
+  CHECK(cudaMemsetAsync(d_system_errors.get(), 0, 2u * sizeof(std::uint32_t), stream) ==
+        cudaSuccess);
+  CHECK(cudaMemsetAsync(d_plan_error.get(), 0, sizeof(std::uint32_t), stream) == cudaSuccess);
+  CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) == cudaSuccess);
+  CHECK(add_gfn1_classical_corrections_cuda(
+            compact_plan, d_positions.get(), d_coordination.get(), d_active.get(),
+            d_energies_compact.get(), d_gradients_compact.get(), workspace, d_system_errors.get(),
+            d_plan_error.get(), stream) == cudaSuccess);
+  CHECK(cudaStreamEndCapture(stream, &graph) == cudaSuccess);
+  CHECK(cudaGraphInstantiate(&executable, graph, 0) == cudaSuccess);
+  CHECK(cudaGraphLaunch(executable, stream) == cudaSuccess);
+  std::vector<double> compact_energies;
+  std::vector<double> compact_gradients;
+  CHECK(d_energies_compact.download(compact_energies, stream) == cudaSuccess);
+  CHECK(d_gradients_compact.download(compact_gradients, stream) == cudaSuccess);
+  CHECK(d_system_errors.download(errors, stream) == cudaSuccess);
+  CHECK(cudaStreamSynchronize(stream) == cudaSuccess);
+  CHECK(cudaGraphExecDestroy(executable) == cudaSuccess);
+  CHECK(cudaGraphDestroy(graph) == cudaSuccess);
+  CHECK(cudaStreamDestroy(stream) == cudaSuccess);
+
+  CHECK(errors == std::vector<std::uint32_t>({0u, 0u}));
+  for (std::size_t sys = 0u; sys < 2u; ++sys) {
+    CHECK(std::abs(compact_energies[sys] - expanded_energies[sys]) <= 1.0e-14);
+  }
+  for (std::size_t idx = 0u; idx < compact_gradients.size(); ++idx) {
+    CHECK(std::abs(compact_gradients[idx] - expanded_gradients[idx]) <= 1.0e-14);
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main() {
-  const std::array<int (*)(), 6> tests{
+  const std::array<int (*)(), 7> tests{
       {test_energy_gradient_and_finite_difference, test_peer_failure_is_transactional,
        test_nonfinite_reference_cn_is_transactional, test_active_mask_and_gradient_overflow,
-       test_late_halogen_failure_is_transactional, test_synchronous_rejection_and_graph_replay}};
+       test_late_halogen_failure_is_transactional, test_synchronous_rejection_and_graph_replay,
+       test_compact_d3_table_matches_expanded_arrays_across_multi_warp_batch}};
   for (const auto test : tests) {
     const int status = test();
     if (status != 0) return status;

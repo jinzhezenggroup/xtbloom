@@ -500,6 +500,67 @@ int test_validation_is_non_mutating() {
   return 0;
 }
 
+int test_workspace_reuse_preserves_storage_and_transactionality() {
+  std::string error;
+  std::array<double, 9> matrix{};
+  CHECK(xtbloom::detail::gfn2::build_alpb_polar_matrix_cpu(
+            kAtomCount, kPositions.data(), kBornRadii.data(), kCavityRadii.data(), alpb_settings(),
+            matrix.data(), error) == XTBLOOM_STATUS_SUCCESS);
+
+  xtbloom::detail::gfn2::AlpbPolarWorkspace workspace;
+  workspace.scratch.resize(static_cast<std::size_t>(kAtomCount) * 3u);
+  const double* initial_data = workspace.scratch.data();
+  const std::size_t initial_capacity = workspace.scratch.capacity();
+
+  std::array<double, 3> ref_potentials{};
+  double ref_energy = 0.0;
+  CHECK(xtbloom::detail::gfn2::evaluate_alpb_polar_cpu(kAtomCount, matrix.data(), kCharges.data(),
+                                                       ref_potentials.data(), &ref_energy,
+                                                       error) == XTBLOOM_STATUS_SUCCESS);
+  std::array<double, 9> ref_gradients{};
+  ref_gradients.fill(0.25);
+  CHECK(xtbloom::detail::gfn2::add_alpb_polar_gradient_cpu(
+            kAtomCount, kPositions.data(), kBornRadii.data(), kCavityRadii.data(), kCharges.data(),
+            alpb_settings(), ref_gradients.data(), error) == XTBLOOM_STATUS_SUCCESS);
+
+  for (int iter = 0; iter < 4; ++iter) {
+    std::array<double, 3> potentials{};
+    double energy = 0.0;
+    CHECK(xtbloom::detail::gfn2::evaluate_alpb_polar_cpu(kAtomCount, matrix.data(), kCharges.data(),
+                                                         potentials.data(), &energy, workspace,
+                                                         error) == XTBLOOM_STATUS_SUCCESS);
+    CHECK(workspace.scratch.data() == initial_data);
+    CHECK(workspace.scratch.capacity() == initial_capacity);
+    CHECK(energy == ref_energy);
+    CHECK(potentials == ref_potentials);
+
+    std::array<double, 9> gradients{};
+    gradients.fill(0.25);
+    CHECK(xtbloom::detail::gfn2::add_alpb_polar_gradient_cpu(
+              kAtomCount, kPositions.data(), kBornRadii.data(), kCavityRadii.data(),
+              kCharges.data(), alpb_settings(), gradients.data(), workspace,
+              error) == XTBLOOM_STATUS_SUCCESS);
+    CHECK(workspace.scratch.data() == initial_data);
+    CHECK(workspace.scratch.capacity() == initial_capacity);
+    CHECK(gradients == ref_gradients);
+  }
+
+  // Overflow failure still leaves caller outputs untouched when using workspace.
+  std::array<double, 9> preserved{};
+  preserved.fill(73.0);
+  auto unstable_charges = kCharges;
+  unstable_charges[0] = std::numeric_limits<double>::max();
+  unstable_charges[1] = std::numeric_limits<double>::max();
+  CHECK(xtbloom::detail::gfn2::add_alpb_polar_gradient_cpu(
+            kAtomCount, kPositions.data(), kBornRadii.data(), kCavityRadii.data(),
+            unstable_charges.data(), alpb_settings(), preserved.data(), workspace,
+            error) == XTBLOOM_STATUS_INVALID_ARGUMENT);
+  for (const double value : preserved) {
+    CHECK(value == 73.0);
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -519,6 +580,10 @@ int main() {
     return status;
   }
   if (const int status = test_empty_and_coincident_limits(); status != 0) {
+    return status;
+  }
+  if (const int status = test_workspace_reuse_preserves_storage_and_transactionality();
+      status != 0) {
     return status;
   }
   return test_validation_is_non_mutating();

@@ -632,20 +632,13 @@ xtbloom_status_t expected_gfn1_host_plan_bytes(const PublicHostBatch& batch,
 
   std::vector<std::uint8_t> d3_reference_counts;
   std::vector<double> d3_reference_cn;
-  std::vector<double> d3_reference_c6;
-  std::vector<double> d3_pair_rrij;
-  std::vector<double> d3_pair_damping_radii;
   std::vector<double> halogen_scaled_radii;
   std::vector<double> halogen_bond_strength;
   std::vector<std::uint8_t> halogen_donor;
   std::vector<std::uint8_t> halogen_acceptor;
   const std::size_t atoms = static_cast<std::size_t>(total_atoms);
-  const std::size_t pairs = static_cast<std::size_t>(d3.total_pairs());
   d3_reference_counts.assign(atoms, 0u);
   d3_reference_cn.assign(atoms * gfn1::kD3MaximumReferences, 0.0);
-  d3_reference_c6.assign(pairs * gfn1::kD3MaximumReferences * gfn1::kD3MaximumReferences, 0.0);
-  d3_pair_rrij.assign(pairs, 0.0);
-  d3_pair_damping_radii.assign(pairs, 0.0);
   halogen_scaled_radii.resize(atoms);
   halogen_bond_strength.resize(atoms);
   halogen_donor.resize(atoms);
@@ -656,10 +649,8 @@ xtbloom_status_t expected_gfn1_host_plan_bytes(const PublicHostBatch& batch,
       mulliken.resident_bytes() + mixer.resident_bytes() + driver.resident_bytes() +
           d3.resident_bytes() + halogen.resident_bytes(),
       vector_storage_bytes(d3_reference_counts) + vector_storage_bytes(d3_reference_cn) +
-          vector_storage_bytes(d3_reference_c6) + vector_storage_bytes(d3_pair_rrij) +
-          vector_storage_bytes(d3_pair_damping_radii) + vector_storage_bytes(halogen_scaled_radii) +
-          vector_storage_bytes(halogen_bond_strength) + vector_storage_bytes(halogen_donor) +
-          vector_storage_bytes(halogen_acceptor),
+          vector_storage_bytes(halogen_scaled_radii) + vector_storage_bytes(halogen_bond_strength) +
+          vector_storage_bytes(halogen_donor) + vector_storage_bytes(halogen_acceptor),
       wavefunction.workspace_size_bytes,
   };
   return XTBLOOM_STATUS_SUCCESS;

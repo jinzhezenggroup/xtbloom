@@ -9,6 +9,7 @@
 #include <type_traits>
 
 #include "backends/common/xtb_model.hpp"
+#include "backends/cuda/gfn1_d3_parameters.cuh"
 
 namespace xtbloom::detail::cuda {
 
@@ -26,8 +27,11 @@ enum class Gfn1ClassicalCorrectionDeviceError : std::uint32_t {
 };
 
 /* Immutable CUDA projection of the charge-independent GFN1 D3(BJ) and
- * halogen-bond corrections. All parameter arrays are expanded by the host
- * model plan so device code never indexes a different model's parameter table. */
+ * halogen-bond corrections. Production plans populate `atomic_numbers` and
+ * `d3_table` (~259 KiB shared per GPU) while leaving `reference_c6`,
+ * `pair_rrij`, and `pair_damping_radii` null so O(N_pairs * 49) expanded pair
+ * tables are never materialized. Explicit per-pair override arrays remain
+ * supported when `d3_table.elements == nullptr` for synthetic unit tests. */
 struct Gfn1ClassicalCorrectionDevicePlan {
   std::int64_t batch_size = 0;
   std::int64_t total_atoms = 0;
@@ -40,7 +44,7 @@ struct Gfn1ClassicalCorrectionDevicePlan {
 
   const std::uint8_t* reference_counts = nullptr;
   const double* reference_cn = nullptr;  // [nat, 7]
-  const double* reference_c6 = nullptr;  // [npair, 49]
+  const double* reference_c6 = nullptr;  // [npair, 49], optional when d3_table is bound
   const double* pair_rrij = nullptr;
   const double* pair_damping_radii = nullptr;
 
@@ -65,6 +69,12 @@ struct Gfn1ClassicalCorrectionDevicePlan {
   std::int64_t halogen_bond_strength_elements = 0;
   std::int64_t halogen_donor_elements = 0;
   std::int64_t halogen_acceptor_elements = 0;
+
+  /* Appended compact device-table fields preserve aggregate initialization order
+   * in existing explicit-array white-box unit tests. */
+  const std::int32_t* atomic_numbers = nullptr;
+  std::int64_t atomic_number_elements = 0;
+  Gfn1D3DeviceTable d3_table{};
 };
 
 struct Gfn1ClassicalCorrectionDeviceWorkspace {
@@ -98,12 +108,10 @@ bool validate_gfn1_classical_correction_binding(
 
 /* Add GFN1 D3(BJ)+halogen corrections to finite caller-owned accumulators.
  * Either energies or gradients may be null, but not both. Each active system
- * publishes both candidates only after every correction and final finiteness
- * check succeeds, so a peer-local failure leaves its accumulators unchanged.
- * The kernel is one serial worker per ragged member to retain the CPU
- * reference's deterministic pair/triple accumulation order. No allocation,
- * transfer, synchronization, or host polling occurs and the launch is CUDA
- * Graph compatible. */
+ * executes across a full 32-lane warp using deterministic atom-centric pair
+ * accumulation and warp-shuffle reductions (zero floating-point atomics and
+ * zero CTA barriers), publishing candidates only after every correction and
+ * final finiteness check succeeds. */
 cudaError_t add_gfn1_classical_corrections_cuda(
     const Gfn1ClassicalCorrectionDevicePlan& plan, const double* positions,
     const double* coordination_numbers, const std::uint8_t* active_mask, double* energies,

@@ -1759,8 +1759,10 @@ if(XTBLOOM_HAS_CUDA)
     src/backends/cuda/cuda_runtime.cu
     src/runtime/cuda_descriptor_validation.cu
     src/runtime/gfn2_cuda_topology_staging.cu
+    src/runtime/gfn2_cuda_host_plans.cu
     src/runtime/gfn2_cuda_execution.cu
     src/runtime/result_owner_cuda.cu
+    src/backends/cuda/gfn1_d3_parameters.cu
     src/backends/cuda/gfn1_classical_corrections.cu
     src/backends/cuda/gfn2_aes2.cu
     src/backends/cuda/gfn2_classical_force.cu
