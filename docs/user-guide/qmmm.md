@@ -60,10 +60,11 @@ periodic model.
 
 ## What this does not mean
 
-The response interface is not a lattice/PBC descriptor. xTBloom does not build
-Ewald sums, periodic neighbor lists, or periodic GFN2 multipole interactions.
-The external program owns those operations and supplies the resulting `b` and
-$A$ fields.
+The response interface is not a lattice/PBC descriptor. For this interface,
+the external program owns the Ewald sums, periodic neighbor lists, and periodic
+multipole interactions used to construct the `b` and $A$ fields. Native
+three-dimensional GFN2 periodic execution uses separate
+[native cell descriptors](c-api.md#native-cell-descriptors-abi-v4).
 
 See [theory and equations](../theory/qmmm.md) for the screened interaction,
 energy, gradients, pinned xTB reference, and validation case.

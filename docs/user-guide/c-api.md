@@ -209,15 +209,16 @@ reserved but not supported.
 The two buffers must be supplied together. A `NONE` item uses an all-zero cell;
 an `XYZ` item requires a finite, right-handed, nonsingular cell. V1/V2/V3
 callers and V4 batches containing only `NONE` items keep molecular behavior.
-CPU GFN2 accepts complete `XYZ` requests for energy, forces, and atomic
-charges. A CPU GFN2 request may additionally set
+CPU and CUDA GFN2 accept complete `XYZ` requests for energy, forces, atomic
+charges, and dipole moments. An all-`XYZ` GFN2 batch may additionally set
 `XTBLOOM_COMPUTE_STRAIN_DERIVATIVES` and provide the ABI-v3 result suffix;
 the nine row-major values are the fixed-alpha derivative `Xi = dE/dε` in
 Hartree for the affine direct-cell deformation documented in
-`docs/theory/periodic-gfn2.md`. CUDA GFN2 `XYZ` requests currently use the same
-validated CPU periodic evaluator through an asynchronous host bridge; they are
-not yet CUDA-native Ewald/multipole execution. GFN1 `XYZ` remains explicitly
-refused until its periodic physics is connected. This descriptor is not the
+`docs/theory/periodic-gfn2.md`. Synchronous CUDA `XYZ` requests without strain
+derivatives use native CUDA periodic kernels. Synchronous requests with strain
+derivatives and asynchronous CUDA `XYZ` requests use the validated CPU periodic
+evaluator through a host bridge. GFN1 `XYZ` requests return `NOT_IMPLEMENTED`.
+This descriptor is not the
 caller-supplied periodic `b + A*q` embedding operator and does not make
 solvation periodic.
 
@@ -368,6 +369,8 @@ invalid argument and never falls back to `FRESH`. An accepted `FRESH` attempt
 consumes the preceding compatible checkpoint before execution. If that attempt
 later fails—including a stream-ordered CUDA error discovered after enqueue—the
 older checkpoint is not reused, and the next strict `WARM` call rejects.
+On CUDA, switching between molecular execution and the periodic host bridge
+does not preserve a checkpoint for later reuse on the previous route.
 
 For otherwise identical inputs at the same geometry, a `WARM` call restarts SCC
 from the checkpoint electronic state and reconverges, so its reported energy
