@@ -1158,13 +1158,11 @@ __global__ void add_native_periodic_coordination_vjp_kernel(
   }
 }
 
-__global__ void es2_topology_preflight_kernel(Gfn2ClassicalForceDevicePlan plan,
-                                              std::uint32_t* device_error,
+__global__ void es2_topology_preflight_kernel(Gfn2ES2DeviceBatch batch, std::uint32_t* device_error,
                                               std::uint32_t* sequence_active) {
   if (blockIdx.x != 0 || !sequence_is_open(sequence_active)) {
     return;
   }
-  const Gfn2ES2DeviceBatch batch = plan.es2_batch;
   __shared__ int valid;
   if (threadIdx.x == 0) {
     valid = batch.atom_offsets[0] == 0 &&
@@ -1220,8 +1218,8 @@ __global__ void es2_topology_preflight_kernel(Gfn2ClassicalForceDevicePlan plan,
   }
 }
 
-__global__ void es2_gradient_kernel(Gfn2ClassicalForceDevicePlan plan,
-                                    Gfn2ClassicalForceDeviceInput input,
+__global__ void es2_gradient_kernel(Gfn2ES2DeviceBatch batch, Gfn2ES2DeviceCache es2_cache,
+                                    const double* positions, const double* shell_charges,
                                     Gfn2ClassicalForceDeviceWorkspace workspace,
                                     std::uint32_t* system_errors, std::uint32_t* device_error) {
   const std::int64_t system = static_cast<std::int64_t>(blockIdx.x);
@@ -1233,7 +1231,6 @@ __global__ void es2_gradient_kernel(Gfn2ClassicalForceDevicePlan plan,
   if (valid == 0) {
     return;
   }
-  const Gfn2ES2DeviceBatch batch = plan.es2_batch;
   const std::int64_t atom_begin = batch.atom_offsets[system];
   const std::int64_t atom_end = batch.atom_offsets[system + 1];
   const std::int64_t shell_begin = batch.batch_shell_offsets[system];
@@ -1242,13 +1239,13 @@ __global__ void es2_gradient_kernel(Gfn2ClassicalForceDevicePlan plan,
   const std::int64_t shells = shell_end - shell_begin;
   for (std::int64_t atom = atom_begin + threadIdx.x; atom < atom_end; atom += blockDim.x) {
     const std::int64_t coordinate = atom * 3;
-    if (!isfinite(input.positions[coordinate]) || !isfinite(input.positions[coordinate + 1]) ||
-        !isfinite(input.positions[coordinate + 2])) {
+    if (!isfinite(positions[coordinate]) || !isfinite(positions[coordinate + 1]) ||
+        !isfinite(positions[coordinate + 2])) {
       atomicExch(&valid, 0);
     }
   }
   for (std::int64_t shell = shell_begin + threadIdx.x; shell < shell_end; shell += blockDim.x) {
-    if (!isfinite(input.shell_charges[shell])) {
+    if (!isfinite(shell_charges[shell])) {
       atomicExch(&valid, 0);
     }
   }
@@ -1281,9 +1278,9 @@ __global__ void es2_gradient_kernel(Gfn2ClassicalForceDevicePlan plan,
              ++lower_shell) {
           const std::int64_t matrix =
               matrix_begin + (upper_shell - shell_begin) * shells + lower_shell - shell_begin;
-          const double kernel = plan.es2_cache.coulomb_matrix[matrix];
-          double term = input.shell_charges[upper_shell] * kernel;
-          term *= input.shell_charges[lower_shell];
+          const double kernel = es2_cache.coulomb_matrix[matrix];
+          double term = shell_charges[upper_shell] * kernel;
+          term *= shell_charges[lower_shell];
           term *= kernel;
           term *= kernel;
           const double updated = weighted + term;
@@ -1296,8 +1293,7 @@ __global__ void es2_gradient_kernel(Gfn2ClassicalForceDevicePlan plan,
       }
       const double sign = atom == upper ? -1.0 : 1.0;
       for (int axis = 0; finite_result && axis < 3; ++axis) {
-        const double displacement =
-            input.positions[upper * 3 + axis] - input.positions[lower * 3 + axis];
+        const double displacement = positions[upper * 3 + axis] - positions[lower * 3 + axis];
         const double term = sign * weighted * displacement;
         const double updated = contribution[axis] + term;
         if (!isfinite(displacement) || !isfinite(term) || !isfinite(updated)) {
@@ -1591,14 +1587,15 @@ static cudaError_t add_classical_forces_impl(
 
   if (component_enabled(plan.enabled_components, Gfn2ClassicalForceComponent::kES2) &&
       !native_periodic) {
-    es2_topology_preflight_kernel<<<1, kThreadsPerBlock, 0, stream>>>(plan, device_error,
+    es2_topology_preflight_kernel<<<1, kThreadsPerBlock, 0, stream>>>(plan.es2_batch, device_error,
                                                                       workspace.sequence_active);
     status = check_launch();
     if (status != cudaSuccess) {
       return status;
     }
     es2_gradient_kernel<<<static_cast<unsigned int>(plan.batch_size), kThreadsPerBlock, 0,
-                          stream>>>(plan, input, workspace, system_errors, device_error);
+                          stream>>>(plan.es2_batch, plan.es2_cache, input.positions,
+                                    input.shell_charges, workspace, system_errors, device_error);
     status = check_launch();
     if (status != cudaSuccess) {
       return status;
