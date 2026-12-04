@@ -140,33 +140,17 @@ __device__ bool canonical_member_is_active(const Gfn2SccIterationDeviceActivity&
 }
 
 /* Active-aware plan validation follows the same gate order as the physics
- * primitives: sequence, any-active, then active topology.  Inactive offsets
- * are generation-local poison and cannot be used to validate their peers. */
+ * primitives: sequence, then active topology.  Inactive offsets are
+ * generation-local poison and cannot be used to validate their peers.
+ * Keeping this kernel free of __shared__ memory and __syncthreads() barriers
+ * avoids Blackwell device-launched conditional-Graph synccheck false positives. */
 __global__ void canonical_topology_preflight_kernel(
     Gfn2SccPotentialDeviceBatch batch, Gfn2SccIterationDeviceActivity activity,
     Gfn2SccPotentialDeviceWorkspace workspace, std::int64_t dipole_total,
     std::int64_t quadrupole_total, std::int64_t dipole_components,
     std::int64_t quadrupole_components, std::uint32_t* device_error) {
-  __shared__ int sequence_open;
-  __shared__ int any_active;
-  if (threadIdx.x == 0) {
-    sequence_open =
-        atomicAdd(const_cast<std::uint32_t*>(activity.sequence_active), 0u) == 1u ? 1 : 0;
-    any_active = 0;
-    *workspace.sequence_active =
-        sequence_open != 0 && !is_plan_error(atomicAdd(device_error, 0u)) ? 1u : 0u;
-  }
-  __syncthreads();
-  if (sequence_open == 0 || !sequence_is_active(workspace)) {
-    return;
-  }
-  for (std::int64_t system = threadIdx.x; system < batch.batch_size; system += blockDim.x) {
-    if (activity.active_mask[system] == 1u) {
-      atomicExch(&any_active, 1);
-    }
-  }
-  __syncthreads();
-  if (any_active == 0 || !sequence_is_active(workspace)) {
+  if (atomicAdd(const_cast<std::uint32_t*>(activity.sequence_active), 0u) != 1u ||
+      !sequence_is_active(workspace)) {
     return;
   }
 
@@ -308,21 +292,18 @@ __global__ void spin_potential_topology_preflight_kernel(Gfn2SccPotentialDeviceB
   }
 }
 
-__global__ void reduce_mixed_atomic_charge_kernel(Gfn2SccPotentialDeviceBatch batch,
-                                                  Gfn2SccPotentialDeviceMixedFields mixed,
-                                                  Gfn2SccIterationDeviceActivity activity,
-                                                  Gfn2SccPotentialDeviceWorkspace workspace,
-                                                  std::uint32_t* system_errors,
-                                                  std::uint32_t* device_error) {
+/* Validate every shell metadata entry and mixed shell charge in its own
+ * stream-ordered kernel before atom reduction rereads qsh. Splitting preflight
+ * from reduction preserves deterministic shell-charge error precedence without
+ * CTA __syncthreads() barriers inside device-launched SCC Graphs. */
+__global__ void preflight_mixed_atomic_charge_kernel(Gfn2SccPotentialDeviceBatch batch,
+                                                     Gfn2SccPotentialDeviceMixedFields mixed,
+                                                     Gfn2SccIterationDeviceActivity activity,
+                                                     Gfn2SccPotentialDeviceWorkspace workspace,
+                                                     std::uint32_t* system_errors,
+                                                     std::uint32_t* device_error) {
   const std::int64_t system = static_cast<std::int64_t>(blockIdx.x);
-  __shared__ int active;
-  __shared__ int valid;
-  if (threadIdx.x == 0) {
-    active = canonical_member_is_active(activity, workspace, system_errors, system) ? 1 : 0;
-    valid = 1;
-  }
-  __syncthreads();
-  if (active == 0) {
+  if (!canonical_member_is_active(activity, workspace, system_errors, system)) {
     return;
   }
 
@@ -336,19 +317,31 @@ __global__ void reduce_mixed_atomic_charge_kernel(Gfn2SccPotentialDeviceBatch ba
     if (atom < atom_begin || atom >= atom_end) {
       record_system_error(system_errors, system, device_error,
                           Gfn2SccPotentialDeviceError::kInvalidShellMetadata);
-      atomicExch(&valid, 0);
       continue;
     }
     if (!isfinite(mixed.qsh[qsh_begin + shell - shell_begin])) {
       record_system_error(system_errors, system, device_error,
                           Gfn2SccPotentialDeviceError::kNonfiniteMixedShellCharge);
-      atomicExch(&valid, 0);
     }
   }
-  __syncthreads();
-  if (valid == 0) {
+}
+
+__global__ void reduce_mixed_atomic_charge_kernel(Gfn2SccPotentialDeviceBatch batch,
+                                                  Gfn2SccPotentialDeviceMixedFields mixed,
+                                                  Gfn2SccIterationDeviceActivity activity,
+                                                  Gfn2SccPotentialDeviceWorkspace workspace,
+                                                  std::uint32_t* system_errors,
+                                                  std::uint32_t* device_error) {
+  const std::int64_t system = static_cast<std::int64_t>(blockIdx.x);
+  if (!canonical_member_is_active(activity, workspace, system_errors, system)) {
     return;
   }
+
+  const std::int64_t atom_begin = batch.atom_offsets[system];
+  const std::int64_t atom_end = batch.atom_offsets[system + 1];
+  const std::int64_t shell_begin = batch.batch_shell_offsets[system];
+  const std::int64_t shell_end = batch.batch_shell_offsets[system + 1];
+  const std::int64_t qsh_begin = batch.qsh_offsets[system];
   for (std::int64_t atom = atom_begin + threadIdx.x; atom < atom_end; atom += blockDim.x) {
     double charge = 0.0;
     for (std::int64_t shell = shell_begin; shell < shell_end; ++shell) {
@@ -359,7 +352,6 @@ __global__ void reduce_mixed_atomic_charge_kernel(Gfn2SccPotentialDeviceBatch ba
       if (!isfinite(updated)) {
         record_system_error(system_errors, system, device_error,
                             Gfn2SccPotentialDeviceError::kNonfiniteAtomicChargeReduction);
-        atomicExch(&valid, 0);
         break;
       }
       charge = updated;
@@ -441,35 +433,27 @@ __global__ void spin_reduction_preflight_kernel(Gfn2SccPotentialDeviceBatch batc
   }
 }
 
-__global__ void reduce_spin_atomic_charges_kernel(Gfn2SccPotentialDeviceBatch batch,
-                                                  Gfn2WavefunctionLayoutView layout,
-                                                  Gfn2SccPotentialDeviceMixedFields mixed,
-                                                  Gfn2SccIterationDeviceActivity activity,
-                                                  Gfn2SccPotentialDeviceWorkspace workspace,
-                                                  std::uint32_t* system_errors,
-                                                  std::uint32_t* device_error) {
+/* Validate spin-channel mixed shell charges and multipoles in a separate
+ * barrier-free preflight kernel before reducing per-atom spin charges. This
+ * eliminates __shared__ flags and __syncthreads() barriers that previously
+ * triggered Compute Sanitizer synccheck false positives inside device-launched
+ * SCC conditional Graphs on sm_120 (#264, #279, #539). */
+__global__ void preflight_spin_mixed_fields_kernel(Gfn2SccPotentialDeviceBatch batch,
+                                                   Gfn2WavefunctionLayoutView layout,
+                                                   Gfn2SccPotentialDeviceMixedFields mixed,
+                                                   Gfn2SccIterationDeviceActivity activity,
+                                                   Gfn2SccPotentialDeviceWorkspace workspace,
+                                                   std::uint32_t* system_errors,
+                                                   std::uint32_t* device_error) {
   const std::int64_t system = static_cast<std::int64_t>(blockIdx.x);
-  __shared__ int active;
-  __shared__ int valid;
-  if (threadIdx.x == 0) {
-    active = canonical_member_is_active(activity, workspace, system_errors, system) ? 1 : 0;
-    valid = 1;
-  }
-  __syncthreads();
-  if (active == 0) {
+  if (!canonical_member_is_active(activity, workspace, system_errors, system)) {
     return;
   }
 
-  const std::int64_t atom_begin = batch.atom_offsets[system];
-  const std::int64_t atom_end = batch.atom_offsets[system + 1];
-  const std::int64_t shell_begin = batch.batch_shell_offsets[system];
-  const std::int64_t shell_end = batch.batch_shell_offsets[system + 1];
   const std::int64_t spin_shell_begin = layout.spin_shell_offsets[system];
   const std::int64_t spin_shell_end = layout.spin_shell_offsets[system + 1];
   const std::int64_t spin_atom_begin = layout.spin_atom_offsets[system];
   const std::int64_t spin_atom_end = layout.spin_atom_offsets[system + 1];
-  const std::int64_t physical_atoms = atom_end - atom_begin;
-  const std::int64_t physical_shells = shell_end - shell_begin;
   const bool multipoles_enabled = batch.model == XtbModelFlavor::kGfn2;
 
   for (std::int64_t shell = spin_shell_begin + threadIdx.x; shell < spin_shell_end;
@@ -477,7 +461,6 @@ __global__ void reduce_spin_atomic_charges_kernel(Gfn2SccPotentialDeviceBatch ba
     if (!isfinite(mixed.qsh[shell])) {
       record_system_error(system_errors, system, device_error,
                           Gfn2SccPotentialDeviceError::kNonfiniteMixedShellCharge);
-      atomicExch(&valid, 0);
     }
   }
   if (multipoles_enabled) {
@@ -486,7 +469,6 @@ __global__ void reduce_spin_atomic_charges_kernel(Gfn2SccPotentialDeviceBatch ba
       if (!isfinite(mixed.dipoles[element])) {
         record_system_error(system_errors, system, device_error,
                             Gfn2SccPotentialDeviceError::kNonfiniteMixedDipole);
-        atomicExch(&valid, 0);
       }
     }
     for (std::int64_t element =
@@ -495,15 +477,33 @@ __global__ void reduce_spin_atomic_charges_kernel(Gfn2SccPotentialDeviceBatch ba
       if (!isfinite(mixed.quadrupoles[element])) {
         record_system_error(system_errors, system, device_error,
                             Gfn2SccPotentialDeviceError::kNonfiniteMixedQuadrupole);
-        atomicExch(&valid, 0);
       }
     }
   }
+}
 
-  __syncthreads();
-  if (valid == 0) {
+__global__ void reduce_spin_atomic_charges_kernel(Gfn2SccPotentialDeviceBatch batch,
+                                                  Gfn2WavefunctionLayoutView layout,
+                                                  Gfn2SccPotentialDeviceMixedFields mixed,
+                                                  Gfn2SccIterationDeviceActivity activity,
+                                                  Gfn2SccPotentialDeviceWorkspace workspace,
+                                                  std::uint32_t* system_errors,
+                                                  std::uint32_t* device_error) {
+  const std::int64_t system = static_cast<std::int64_t>(blockIdx.x);
+  if (!canonical_member_is_active(activity, workspace, system_errors, system)) {
     return;
   }
+
+  const std::int64_t atom_begin = batch.atom_offsets[system];
+  const std::int64_t atom_end = batch.atom_offsets[system + 1];
+  const std::int64_t shell_begin = batch.batch_shell_offsets[system];
+  const std::int64_t shell_end = batch.batch_shell_offsets[system + 1];
+  const std::int64_t spin_shell_begin = layout.spin_shell_offsets[system];
+  const std::int64_t spin_atom_begin = layout.spin_atom_offsets[system];
+  const std::int64_t spin_atom_end = layout.spin_atom_offsets[system + 1];
+  const std::int64_t physical_atoms = atom_end - atom_begin;
+  const std::int64_t physical_shells = shell_end - shell_begin;
+
   for (std::int64_t spin_atom = spin_atom_begin + threadIdx.x; spin_atom < spin_atom_end;
        spin_atom += blockDim.x) {
     const std::int64_t local = spin_atom - spin_atom_begin;
@@ -520,7 +520,6 @@ __global__ void reduce_spin_atomic_charges_kernel(Gfn2SccPotentialDeviceBatch ba
       if (!isfinite(updated)) {
         record_system_error(system_errors, system, device_error,
                             Gfn2SccPotentialDeviceError::kNonfiniteAtomicChargeReduction);
-        atomicExch(&valid, 0);
         break;
       }
       charge = updated;
@@ -574,31 +573,61 @@ __global__ void publish_spin_multipole_projection_kernel(
   }
 }
 
+/* Stage and validate shell charges in a stream-ordered preflight kernel before
+ * atom-level charge reduction and multipole staging run. */
+__global__ void preflight_gather_mixed_kernel(Gfn2SccPotentialDeviceBatch batch,
+                                              Gfn2SccPotentialDeviceMixedFields mixed,
+                                              Gfn2SccPotentialDeviceActivity activity,
+                                              Gfn2SccPotentialDeviceWorkspace workspace,
+                                              std::uint32_t* system_errors,
+                                              std::uint32_t* device_error) {
+  const std::int64_t system = static_cast<std::int64_t>(blockIdx.x);
+  if (!sequence_is_active(workspace) || !system_is_valid(system_errors, system)) {
+    return;
+  }
+  const std::uint8_t state = activity.active_mask == nullptr ? 1u : activity.active_mask[system];
+  if (state > 1u) {
+    if (threadIdx.x == 0) {
+      record_system_error(system_errors, system, device_error,
+                          Gfn2SccPotentialDeviceError::kInvalidActiveMask);
+    }
+    return;
+  }
+  if (state == 0u) {
+    return;
+  }
+
+  const std::int64_t atom_begin = batch.atom_offsets[system];
+  const std::int64_t atom_end = batch.atom_offsets[system + 1];
+  const std::int64_t shell_begin = batch.batch_shell_offsets[system];
+  const std::int64_t shell_end = batch.batch_shell_offsets[system + 1];
+  const std::int64_t qsh_begin = batch.qsh_offsets[system];
+
+  for (std::int64_t shell = shell_begin + threadIdx.x; shell < shell_end; shell += blockDim.x) {
+    const std::int64_t atom = batch.shell_to_atom[shell];
+    if (atom < atom_begin || atom >= atom_end) {
+      record_system_error(system_errors, system, device_error,
+                          Gfn2SccPotentialDeviceError::kInvalidShellMetadata);
+      continue;
+    }
+    const double value = mixed.qsh[qsh_begin + shell - shell_begin];
+    if (!isfinite(value)) {
+      record_system_error(system_errors, system, device_error,
+                          Gfn2SccPotentialDeviceError::kNonfiniteMixedShellCharge);
+      continue;
+    }
+    workspace.shell_scratch[shell] = value;
+  }
+}
+
 __global__ void gather_mixed_kernel(Gfn2SccPotentialDeviceBatch batch,
                                     Gfn2SccPotentialDeviceMixedFields mixed,
                                     Gfn2SccPotentialDeviceActivity activity,
                                     Gfn2SccPotentialDeviceWorkspace workspace,
                                     std::uint32_t* system_errors, std::uint32_t* device_error) {
   const std::int64_t system = static_cast<std::int64_t>(blockIdx.x);
-  __shared__ int active;
-  __shared__ int valid;
-  if (threadIdx.x == 0) {
-    active = 0;
-    valid = 1;
-    if (sequence_is_active(workspace) && system_is_valid(system_errors, system)) {
-      const std::uint8_t state =
-          activity.active_mask == nullptr ? 1u : activity.active_mask[system];
-      if (state > 1u) {
-        record_system_error(system_errors, system, device_error,
-                            Gfn2SccPotentialDeviceError::kInvalidActiveMask);
-        valid = 0;
-      } else {
-        active = state == 1u ? 1 : 0;
-      }
-    }
-  }
-  __syncthreads();
-  if (active == 0) {
+  if (!sequence_is_active(workspace) || !system_is_valid(system_errors, system) ||
+      (activity.active_mask != nullptr && activity.active_mask[system] != 1u)) {
     return;
   }
 
@@ -610,31 +639,6 @@ __global__ void gather_mixed_kernel(Gfn2SccPotentialDeviceBatch batch,
   const std::int64_t dipole_begin = batch.dipole_offsets[system];
   const std::int64_t quadrupole_begin = batch.quadrupole_offsets[system];
 
-  for (std::int64_t shell = shell_begin + threadIdx.x; shell < shell_end; shell += blockDim.x) {
-    const std::int64_t atom = batch.shell_to_atom[shell];
-    if (atom < atom_begin || atom >= atom_end) {
-      record_system_error(system_errors, system, device_error,
-                          Gfn2SccPotentialDeviceError::kInvalidShellMetadata);
-      atomicExch(&valid, 0);
-      continue;
-    }
-    const double value = mixed.qsh[qsh_begin + shell - shell_begin];
-    if (!isfinite(value)) {
-      record_system_error(system_errors, system, device_error,
-                          Gfn2SccPotentialDeviceError::kNonfiniteMixedShellCharge);
-      atomicExch(&valid, 0);
-      continue;
-    }
-    workspace.shell_scratch[shell] = value;
-  }
-  /* Finish validation of every shell before any atom reduction rereads qsh.
-   * This makes a nonfinite qsh value deterministically a mixed-shell error;
-   * the reduction phase below is then responsible only for finite addition
-   * overflow. */
-  __syncthreads();
-  if (valid == 0) {
-    return;
-  }
   for (std::int64_t atom = atom_begin + threadIdx.x; atom < atom_end; atom += blockDim.x) {
     const std::int64_t local_atom = atom - atom_begin;
     double charge = 0.0;
@@ -645,7 +649,6 @@ __global__ void gather_mixed_kernel(Gfn2SccPotentialDeviceBatch batch,
         if (!isfinite(updated)) {
           record_system_error(system_errors, system, device_error,
                               Gfn2SccPotentialDeviceError::kNonfiniteAtomicChargeReduction);
-          atomicExch(&valid, 0);
           break;
         }
         charge = updated;
@@ -658,7 +661,6 @@ __global__ void gather_mixed_kernel(Gfn2SccPotentialDeviceBatch batch,
       if (!isfinite(value)) {
         record_system_error(system_errors, system, device_error,
                             Gfn2SccPotentialDeviceError::kNonfiniteMixedDipole);
-        atomicExch(&valid, 0);
       } else {
         workspace.dipole_scratch[atom * kGfn2SccPotentialDipoleComponents + component] = value;
       }
@@ -671,15 +673,12 @@ __global__ void gather_mixed_kernel(Gfn2SccPotentialDeviceBatch batch,
       if (!isfinite(value)) {
         record_system_error(system_errors, system, device_error,
                             Gfn2SccPotentialDeviceError::kNonfiniteMixedQuadrupole);
-        atomicExch(&valid, 0);
       } else {
         workspace.quadrupole_scratch[atom * kGfn2SccPotentialQuadrupoleComponents + component] =
             value;
       }
     }
   }
-  __syncthreads();
-  (void)valid;
 }
 
 __global__ void publish_mixed_kernel(Gfn2SccPotentialDeviceBatch batch,
@@ -714,16 +713,14 @@ __global__ void publish_mixed_kernel(Gfn2SccPotentialDeviceBatch batch,
 }
 
 __device__ double load_component(const double* values, std::int64_t index, bool enabled,
-                                 Gfn2SccPotentialDeviceError error, int* valid,
-                                 std::uint32_t* system_errors, std::int64_t system,
-                                 std::uint32_t* device_error) {
+                                 Gfn2SccPotentialDeviceError error, std::uint32_t* system_errors,
+                                 std::int64_t system, std::uint32_t* device_error) {
   if (!enabled) {
     return 0.0;
   }
   const double value = values[index];
   if (!isfinite(value)) {
     record_system_error(system_errors, system, device_error, error);
-    atomicExch(valid, 0);
     return 0.0;
   }
   return value;
@@ -774,16 +771,7 @@ __global__ void compose_potential_kernel(Gfn2SccPotentialDeviceBatch batch,
                                          std::uint32_t* system_errors,
                                          std::uint32_t* device_error) {
   const std::int64_t system = static_cast<std::int64_t>(blockIdx.x);
-  __shared__ int active;
-  __shared__ int valid;
-  if (threadIdx.x == 0) {
-    active = 0;
-    valid = 1;
-    active = requested_member(activity, workspace, system_errors, system, device_error);
-    valid = active;
-  }
-  __syncthreads();
-  if (active == 0) {
+  if (requested_member(activity, workspace, system_errors, system, device_error) == 0) {
     return;
   }
 
@@ -812,21 +800,20 @@ __global__ void compose_potential_kernel(Gfn2SccPotentialDeviceBatch batch,
 
   for (std::int64_t shell = shell_begin + threadIdx.x; shell < shell_end; shell += blockDim.x) {
     const double es2 = load_component(components.es2_shell, shell, es2_enabled,
-                                      Gfn2SccPotentialDeviceError::kNonfiniteES2Potential, &valid,
+                                      Gfn2SccPotentialDeviceError::kNonfiniteES2Potential,
                                       system_errors, system, device_error);
     const double es3 = load_component(components.es3_shell, shell, es3_enabled,
-                                      Gfn2SccPotentialDeviceError::kNonfiniteES3Potential, &valid,
+                                      Gfn2SccPotentialDeviceError::kNonfiniteES3Potential,
                                       system_errors, system, device_error);
     const double pc =
         load_component(components.explicit_point_charge_shell, shell, pc_enabled,
-                       Gfn2SccPotentialDeviceError::kNonfiniteExplicitPointChargePotential, &valid,
+                       Gfn2SccPotentialDeviceError::kNonfiniteExplicitPointChargePotential,
                        system_errors, system, device_error);
     const double first = es2 + es3;
     const double total = first + pc;
     if (!isfinite(first) || !isfinite(total)) {
       record_system_error(system_errors, system, device_error,
                           Gfn2SccPotentialDeviceError::kNonfiniteShellPotentialArithmetic);
-      atomicExch(&valid, 0);
     } else {
       workspace.shell_scratch[qsh_begin + shell - shell_begin] = total;
     }
@@ -835,24 +822,23 @@ __global__ void compose_potential_kernel(Gfn2SccPotentialDeviceBatch batch,
     const std::int64_t local_atom = atom - atom_begin;
     const double aes2_atomic = load_component(components.aes2_atomic, atom, aes2_enabled,
                                               Gfn2SccPotentialDeviceError::kNonfiniteAES2Potential,
-                                              &valid, system_errors, system, device_error);
+                                              system_errors, system, device_error);
     const double periodic = load_component(components.periodic_atomic, atom, periodic_enabled,
                                            Gfn2SccPotentialDeviceError::kNonfinitePeriodicPotential,
-                                           &valid, system_errors, system, device_error);
+                                           system_errors, system, device_error);
     const double d4 = load_component(components.d4_atomic, atom, d4_enabled,
-                                     Gfn2SccPotentialDeviceError::kNonfiniteD4Potential, &valid,
+                                     Gfn2SccPotentialDeviceError::kNonfiniteD4Potential,
                                      system_errors, system, device_error);
     const double field =
         load_component(components.electric_field_atomic, atom, field_atomic_enabled,
-                       Gfn2SccPotentialDeviceError::kNonfiniteElectricFieldPotential, &valid,
-                       system_errors, system, device_error);
+                       Gfn2SccPotentialDeviceError::kNonfiniteElectricFieldPotential, system_errors,
+                       system, device_error);
     const double first = aes2_atomic + periodic;
     const double second = first + d4;
     const double total = second + field;
     if (!isfinite(first) || !isfinite(second) || !isfinite(total)) {
       record_system_error(system_errors, system, device_error,
                           Gfn2SccPotentialDeviceError::kNonfiniteAtomicPotentialArithmetic);
-      atomicExch(&valid, 0);
     } else {
       workspace.atom_scratch[qat_begin + local_atom] = total;
     }
@@ -862,16 +848,15 @@ __global__ void compose_potential_kernel(Gfn2SccPotentialDeviceBatch batch,
       const std::int64_t index = atom * kGfn2SccPotentialDipoleComponents + component;
       const double aes2 = load_component(components.aes2_dipole, index, aes2_enabled,
                                          Gfn2SccPotentialDeviceError::kNonfiniteAES2Potential,
-                                         &valid, system_errors, system, device_error);
+                                         system_errors, system, device_error);
       const double field =
           load_component(components.electric_field_dipole, index, field_dipole_enabled,
-                         Gfn2SccPotentialDeviceError::kNonfiniteElectricFieldPotential, &valid,
+                         Gfn2SccPotentialDeviceError::kNonfiniteElectricFieldPotential,
                          system_errors, system, device_error);
       const double total = aes2 + field;
       if (!isfinite(total)) {
         record_system_error(system_errors, system, device_error,
                             Gfn2SccPotentialDeviceError::kNonfiniteAtomicPotentialArithmetic);
-        atomicExch(&valid, 0);
       } else {
         workspace.dipole_scratch[dipole_begin + local_atom * kGfn2SccPotentialDipoleComponents +
                                  component] = total;
@@ -884,12 +869,10 @@ __global__ void compose_potential_kernel(Gfn2SccPotentialDeviceBatch batch,
                                    local_atom * kGfn2SccPotentialQuadrupoleComponents + component] =
           load_component(components.aes2_quadrupole,
                          atom * kGfn2SccPotentialQuadrupoleComponents + component, aes2_enabled,
-                         Gfn2SccPotentialDeviceError::kNonfiniteAES2Potential, &valid,
-                         system_errors, system, device_error);
+                         Gfn2SccPotentialDeviceError::kNonfiniteAES2Potential, system_errors,
+                         system, device_error);
     }
   }
-  __syncthreads();
-  (void)valid;
 }
 
 __global__ void compose_spin_potential_kernel(
@@ -898,14 +881,7 @@ __global__ void compose_spin_potential_kernel(
     Gfn2SccPotentialDeviceActivity activity, Gfn2SccPotentialDeviceWorkspace workspace,
     std::uint32_t* system_errors, std::uint32_t* device_error) {
   const std::int64_t system = static_cast<std::int64_t>(blockIdx.x);
-  __shared__ int active;
-  __shared__ int valid;
-  if (threadIdx.x == 0) {
-    active = requested_member(activity, workspace, system_errors, system, device_error);
-    valid = active;
-  }
-  __syncthreads();
-  if (active == 0) {
+  if (requested_member(activity, workspace, system_errors, system, device_error) == 0) {
     return;
   }
 
@@ -938,42 +914,40 @@ __global__ void compose_spin_potential_kernel(
     const std::int64_t local_shell = shell - shell_begin;
     const std::int64_t atom = batch.shell_to_atom[shell];
     const double es2 = load_component(components.es2_shell, shell, es2_enabled,
-                                      Gfn2SccPotentialDeviceError::kNonfiniteES2Potential, &valid,
+                                      Gfn2SccPotentialDeviceError::kNonfiniteES2Potential,
                                       system_errors, system, device_error);
     const double es3 = load_component(components.es3_shell, shell, es3_enabled,
-                                      Gfn2SccPotentialDeviceError::kNonfiniteES3Potential, &valid,
+                                      Gfn2SccPotentialDeviceError::kNonfiniteES3Potential,
                                       system_errors, system, device_error);
     const double pc =
         load_component(components.explicit_point_charge_shell, shell, pc_enabled,
-                       Gfn2SccPotentialDeviceError::kNonfiniteExplicitPointChargePotential, &valid,
+                       Gfn2SccPotentialDeviceError::kNonfiniteExplicitPointChargePotential,
                        system_errors, system, device_error);
     const double first = es2 + es3;
     const double shell_total = first + pc;
     if (!isfinite(first) || !isfinite(shell_total)) {
       record_system_error(system_errors, system, device_error,
                           Gfn2SccPotentialDeviceError::kNonfiniteShellPotentialArithmetic);
-      atomicExch(&valid, 0);
     }
     const double aes2_atomic = load_component(components.aes2_atomic, atom, aes2_enabled,
                                               Gfn2SccPotentialDeviceError::kNonfiniteAES2Potential,
-                                              &valid, system_errors, system, device_error);
+                                              system_errors, system, device_error);
     const double periodic = load_component(components.periodic_atomic, atom, periodic_enabled,
                                            Gfn2SccPotentialDeviceError::kNonfinitePeriodicPotential,
-                                           &valid, system_errors, system, device_error);
+                                           system_errors, system, device_error);
     const double d4 = load_component(components.d4_atomic, atom, d4_enabled,
-                                     Gfn2SccPotentialDeviceError::kNonfiniteD4Potential, &valid,
+                                     Gfn2SccPotentialDeviceError::kNonfiniteD4Potential,
                                      system_errors, system, device_error);
     const double field =
         load_component(components.electric_field_atomic, atom, field_atomic_enabled,
-                       Gfn2SccPotentialDeviceError::kNonfiniteElectricFieldPotential, &valid,
-                       system_errors, system, device_error);
+                       Gfn2SccPotentialDeviceError::kNonfiniteElectricFieldPotential, system_errors,
+                       system, device_error);
     const double atomic_first = aes2_atomic + periodic;
     const double atomic_second = atomic_first + d4;
     const double atomic_total = atomic_second + field;
     if (!isfinite(atomic_first) || !isfinite(atomic_second) || !isfinite(atomic_total)) {
       record_system_error(system_errors, system, device_error,
                           Gfn2SccPotentialDeviceError::kNonfiniteAtomicPotentialArithmetic);
-      atomicExch(&valid, 0);
     }
     /* Match the legacy scalar bridge literally: first collect the raw shell
      * and atomic associations independently, then add vat to vsh once. */
@@ -981,7 +955,6 @@ __global__ void compose_spin_potential_kernel(
     if (!isfinite(complete)) {
       record_system_error(system_errors, system, device_error,
                           Gfn2SccPotentialDeviceError::kNonfiniteShellPotentialArithmetic);
-      atomicExch(&valid, 0);
     } else {
       workspace.shell_scratch[spin_shell_begin + local_shell] = complete;
     }
@@ -991,7 +964,6 @@ __global__ void compose_spin_potential_kernel(
       if (!isfinite(magnetization)) {
         record_system_error(system_errors, system, device_error,
                             Gfn2SccPotentialDeviceError::kNonfiniteSpinPotential);
-        atomicExch(&valid, 0);
       } else {
         workspace.shell_scratch[magnetization_index] = magnetization;
       }
@@ -1002,24 +974,23 @@ __global__ void compose_spin_potential_kernel(
     const std::int64_t charge_atom = spin_atom_begin + local_atom;
     const double aes2_atomic = load_component(components.aes2_atomic, atom, aes2_enabled,
                                               Gfn2SccPotentialDeviceError::kNonfiniteAES2Potential,
-                                              &valid, system_errors, system, device_error);
+                                              system_errors, system, device_error);
     const double periodic = load_component(components.periodic_atomic, atom, periodic_enabled,
                                            Gfn2SccPotentialDeviceError::kNonfinitePeriodicPotential,
-                                           &valid, system_errors, system, device_error);
+                                           system_errors, system, device_error);
     const double d4 = load_component(components.d4_atomic, atom, d4_enabled,
-                                     Gfn2SccPotentialDeviceError::kNonfiniteD4Potential, &valid,
+                                     Gfn2SccPotentialDeviceError::kNonfiniteD4Potential,
                                      system_errors, system, device_error);
     const double field =
         load_component(components.electric_field_atomic, atom, field_atomic_enabled,
-                       Gfn2SccPotentialDeviceError::kNonfiniteElectricFieldPotential, &valid,
-                       system_errors, system, device_error);
+                       Gfn2SccPotentialDeviceError::kNonfiniteElectricFieldPotential, system_errors,
+                       system, device_error);
     const double first = aes2_atomic + periodic;
     const double second = first + d4;
     const double total = second + field;
     if (!isfinite(first) || !isfinite(second) || !isfinite(total)) {
       record_system_error(system_errors, system, device_error,
                           Gfn2SccPotentialDeviceError::kNonfiniteAtomicPotentialArithmetic);
-      atomicExch(&valid, 0);
     } else {
       workspace.atom_scratch[charge_atom] = total;
     }
@@ -1028,16 +999,15 @@ __global__ void compose_spin_potential_kernel(
         const std::int64_t source = atom * kGfn2SccPotentialDipoleComponents + component;
         const double aes2 = load_component(components.aes2_dipole, source, aes2_enabled,
                                            Gfn2SccPotentialDeviceError::kNonfiniteAES2Potential,
-                                           &valid, system_errors, system, device_error);
+                                           system_errors, system, device_error);
         const double field =
             load_component(components.electric_field_dipole, source, field_dipole_enabled,
-                           Gfn2SccPotentialDeviceError::kNonfiniteElectricFieldPotential, &valid,
+                           Gfn2SccPotentialDeviceError::kNonfiniteElectricFieldPotential,
                            system_errors, system, device_error);
         const double total = aes2 + field;
         if (!isfinite(total)) {
           record_system_error(system_errors, system, device_error,
                               Gfn2SccPotentialDeviceError::kNonfiniteAtomicPotentialArithmetic);
-          atomicExch(&valid, 0);
         } else {
           workspace.dipole_scratch[charge_atom * kGfn2SccPotentialDipoleComponents + component] =
               total;
@@ -1049,8 +1019,8 @@ __global__ void compose_spin_potential_kernel(
             .quadrupole_scratch[charge_atom * kGfn2SccPotentialQuadrupoleComponents + component] =
             load_component(components.aes2_quadrupole,
                            atom * kGfn2SccPotentialQuadrupoleComponents + component, aes2_enabled,
-                           Gfn2SccPotentialDeviceError::kNonfiniteAES2Potential, &valid,
-                           system_errors, system, device_error);
+                           Gfn2SccPotentialDeviceError::kNonfiniteAES2Potential, system_errors,
+                           system, device_error);
       }
     }
     if (channels == 2) {
@@ -1071,8 +1041,6 @@ __global__ void compose_spin_potential_kernel(
       }
     }
   }
-  __syncthreads();
-  (void)valid;
 }
 
 template <typename Activity>
@@ -1937,6 +1905,12 @@ cudaError_t launch_canonical_preflight(const Gfn2SccPotentialDeviceBatch& batch,
                                        const Gfn2SccIterationDeviceActivity& activity,
                                        const Gfn2SccPotentialDeviceWorkspace& workspace,
                                        std::uint32_t* device_error, cudaStream_t stream) noexcept {
+  capture_canonical_sequence_kernel<<<1, 1, 0, stream>>>(activity, device_error,
+                                                         workspace.sequence_active);
+  cudaError_t status = cudaGetLastError();
+  if (status != cudaSuccess) {
+    return status;
+  }
   const std::int64_t dipole_components =
       workspace.dipole_elements == 0 ? 0 : kGfn2SccPotentialDipoleComponents;
   const std::int64_t quadrupole_components =
@@ -1985,6 +1959,13 @@ cudaError_t gather_gfn2_scc_mixed_multipoles_cuda(
   if (status != cudaSuccess) {
     return status;
   }
+  preflight_gather_mixed_kernel<<<static_cast<unsigned int>(batch.batch_size), kThreadsPerBlock, 0,
+                                  stream>>>(batch, mixed, activity, workspace, system_errors,
+                                            device_error);
+  status = cudaGetLastError();
+  if (status != cudaSuccess) {
+    return status;
+  }
   gather_mixed_kernel<<<static_cast<unsigned int>(batch.batch_size), kThreadsPerBlock, 0, stream>>>(
       batch, mixed, activity, workspace, system_errors, device_error);
   status = cudaGetLastError();
@@ -2008,6 +1989,13 @@ cudaError_t reduce_gfn2_scc_mixed_atomic_charges_cuda(
     return cudaErrorInvalidValue;
   }
   cudaError_t status = launch_canonical_preflight(batch, activity, workspace, device_error, stream);
+  if (status != cudaSuccess) {
+    return status;
+  }
+  preflight_mixed_atomic_charge_kernel<<<static_cast<unsigned int>(batch.batch_size),
+                                         kThreadsPerBlock, 0, stream>>>(
+      batch, mixed, activity, workspace, system_errors, device_error);
+  status = cudaGetLastError();
   if (status != cudaSuccess) {
     return status;
   }
@@ -2045,6 +2033,13 @@ cudaError_t reduce_gfn2_scc_spin_atomic_charges_cuda(
   spin_reduction_preflight_kernel<<<static_cast<unsigned int>(batch.batch_size), kThreadsPerBlock,
                                     0, stream>>>(batch, layout, activity, workspace, system_errors,
                                                  device_error);
+  status = cudaGetLastError();
+  if (status != cudaSuccess) {
+    return status;
+  }
+  preflight_spin_mixed_fields_kernel<<<static_cast<unsigned int>(batch.batch_size),
+                                       kThreadsPerBlock, 0, stream>>>(
+      batch, layout, mixed, activity, workspace, system_errors, device_error);
   status = cudaGetLastError();
   if (status != cudaSuccess) {
     return status;

@@ -40,6 +40,7 @@ using xtbloom::detail::cuda::Gfn2SccPotentialDeviceTopologyMultipoles;
 using xtbloom::detail::cuda::Gfn2SccPotentialDeviceWorkspace;
 using xtbloom::detail::cuda::kGfn2SccPotentialAllComponents;
 using xtbloom::detail::cuda::reduce_gfn2_scc_mixed_atomic_charges_cuda;
+using xtbloom::detail::cuda::reduce_gfn2_scc_spin_atomic_charges_cuda;
 using xtbloom::detail::cuda::reset_gfn2_scc_potential_device_errors_cuda;
 
 constexpr std::uint64_t kPlanToken = 0x77c20a5e61d934bfULL;
@@ -1733,6 +1734,154 @@ int test_spin_potential_failure_and_alias_contracts() {
   return 0;
 }
 
+int test_spin_atomic_charge_reduction_and_graph_replay() {
+  HostCase host = make_case(8u);
+  constexpr std::size_t inactive = 2u;
+  constexpr std::size_t nonfinite = 5u;
+  host.active[inactive] = 0u;
+  const HostSpinPotentialCase spin_host = make_spin_case(host);
+  CHECK(spin_host.channels[nonfinite] == 2);
+
+  const std::size_t total_spin_shells = spin_host.spin_shell.size();
+  const std::size_t total_spin_atoms = static_cast<std::size_t>(spin_host.atom_offsets.back());
+  std::vector<double> mixed_qsh(total_spin_shells, 0.0);
+  std::vector<double> mixed_dipole(3u * total_spin_atoms, 0.0);
+  std::vector<double> mixed_quadrupole(6u * total_spin_atoms, 0.0);
+  for (std::size_t idx = 0u; idx < total_spin_shells; ++idx) {
+    mixed_qsh[idx] = 0.03125 * static_cast<double>((idx % 13u) + 1u) - 0.1875;
+  }
+  for (std::size_t idx = 0u; idx < mixed_dipole.size(); ++idx) {
+    mixed_dipole[idx] = 0.015625 * static_cast<double>((idx % 11u) + 1u);
+  }
+  for (std::size_t idx = 0u; idx < mixed_quadrupole.size(); ++idx) {
+    mixed_quadrupole[idx] = -0.0078125 * static_cast<double>((idx % 9u) + 1u);
+  }
+
+  /* Poison inactive mixed fields to verify inactive members are never read,
+   * and inject one nonfinite mixed dipole on an active unrestricted system to
+   * verify barrier-free preflight isolates the failure before charge publish. */
+  for (std::int64_t sh = spin_host.shell_offsets[inactive];
+       sh < spin_host.shell_offsets[inactive + 1u]; ++sh) {
+    mixed_qsh[static_cast<std::size_t>(sh)] = std::numeric_limits<double>::quiet_NaN();
+  }
+  const std::int64_t bad_atom = spin_host.atom_offsets[nonfinite];
+  mixed_dipole[static_cast<std::size_t>(3 * bad_atom + 1)] =
+      std::numeric_limits<double>::infinity();
+
+  DeviceFixture physical;
+  SpinPotentialFixture spin_device;
+  CUDA_CHECK(physical.initialize(host));
+  CUDA_CHECK(spin_device.initialize(spin_host));
+  const std::uint32_t open = 1u;
+  CUDA_CHECK(physical.canonical_sequence.copy_from(&open, 1u));
+
+  DeviceBuffer<double> d_mixed_qsh;
+  DeviceBuffer<double> d_mixed_dipole;
+  DeviceBuffer<double> d_mixed_quadrupole;
+  DeviceBuffer<double> d_spin_qat;
+  CUDA_CHECK(upload(d_mixed_qsh, mixed_qsh));
+  CUDA_CHECK(upload(d_mixed_dipole, mixed_dipole));
+  CUDA_CHECK(upload(d_mixed_quadrupole, mixed_quadrupole));
+  CUDA_CHECK(d_spin_qat.allocate(total_spin_atoms));
+  CUDA_CHECK(d_spin_qat.fill(kSentinel, total_spin_atoms));
+
+  Gfn2SccPotentialDeviceMixedFields mixed_view{d_mixed_qsh.get(),
+                                               static_cast<std::int64_t>(total_spin_shells),
+                                               d_mixed_dipole.get(),
+                                               static_cast<std::int64_t>(mixed_dipole.size()),
+                                               d_mixed_quadrupole.get(),
+                                               static_cast<std::int64_t>(mixed_quadrupole.size()),
+                                               kPlanToken};
+  Gfn2SccPotentialDeviceTopologyMultipoles spin_topology{
+      d_mixed_qsh.get(),
+      static_cast<std::int64_t>(total_spin_shells),
+      d_spin_qat.get(),
+      static_cast<std::int64_t>(total_spin_atoms),
+      d_mixed_dipole.get(),
+      static_cast<std::int64_t>(mixed_dipole.size()),
+      d_mixed_quadrupole.get(),
+      static_cast<std::int64_t>(mixed_quadrupole.size()),
+      kPlanToken};
+  Gfn2SccPotentialDeviceTopologyMultipoles physical_topology{
+      physical.topology_shell.get(),
+      static_cast<std::int64_t>(host.mixed_qsh.size()),
+      physical.topology_atom.get(),
+      static_cast<std::int64_t>(host.aes2_atomic.size()),
+      physical.topology_dipole.get(),
+      static_cast<std::int64_t>(host.mixed_dipole.size()),
+      physical.topology_quadrupole.get(),
+      static_cast<std::int64_t>(host.mixed_quadrupole.size()),
+      kPlanToken};
+
+  cudaStream_t stream = nullptr;
+  CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  CUDA_CHECK(reset_gfn2_scc_potential_device_errors_cuda(
+      host.batch_size, physical.system_errors.get(), physical.device_error.get(), stream));
+
+  cudaGraph_t captured = nullptr;
+  cudaGraphExec_t executable = nullptr;
+  CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+  CUDA_CHECK(reduce_gfn2_scc_spin_atomic_charges_cuda(
+      physical.batch(host), spin_device.layout(host, spin_host), mixed_view,
+      physical.canonical_activity(host), spin_topology, physical_topology,
+      spin_device.workspace(spin_host), physical.system_errors.get(), physical.device_error.get(),
+      stream));
+  CUDA_CHECK(cudaStreamEndCapture(stream, &captured));
+  CUDA_CHECK(cudaGraphInstantiate(&executable, captured, nullptr, nullptr, 0));
+  CUDA_CHECK(cudaGraphLaunch(executable, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  std::vector<double> spin_qat(total_spin_atoms);
+  std::vector<double> phys_qat(host.aes2_atomic.size());
+  std::vector<std::uint32_t> errors(8u);
+  CUDA_CHECK(d_spin_qat.copy_to(spin_qat.data(), spin_qat.size(), stream));
+  CUDA_CHECK(physical.topology_atom.copy_to(phys_qat.data(), phys_qat.size(), stream));
+  CUDA_CHECK(physical.system_errors.copy_to(errors.data(), errors.size(), stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  CHECK(errors[inactive] == 0u);
+  CHECK(errors[nonfinite] ==
+        static_cast<std::uint32_t>(Gfn2SccPotentialDeviceError::kNonfiniteMixedDipole));
+  for (std::size_t sys = 0u; sys < 8u; ++sys) {
+    if (sys == inactive || sys == nonfinite) {
+      for (std::int64_t a = spin_host.atom_offsets[sys]; a < spin_host.atom_offsets[sys + 1u];
+           ++a) {
+        CHECK(spin_qat[static_cast<std::size_t>(a)] == kSentinel);
+      }
+      continue;
+    }
+    CHECK(errors[sys] == 0u);
+    const std::int64_t atom_begin = host.atom_offsets[sys];
+    const std::int64_t atom_end = host.atom_offsets[sys + 1u];
+    const std::int64_t shell_begin = host.shell_offsets[sys];
+    const std::int64_t shell_end = host.shell_offsets[sys + 1u];
+    const std::int64_t phys_atoms = atom_end - atom_begin;
+    const std::int64_t phys_shells = shell_end - shell_begin;
+    for (std::int32_t ch = 0; ch < spin_host.channels[sys]; ++ch) {
+      for (std::int64_t la = 0; la < phys_atoms; ++la) {
+        double expected = 0.0;
+        for (std::int64_t sh = shell_begin; sh < shell_end; ++sh) {
+          if (host.shell_to_atom[static_cast<std::size_t>(sh)] == atom_begin + la) {
+            expected += mixed_qsh[static_cast<std::size_t>(spin_host.shell_offsets[sys] +
+                                                           ch * phys_shells + (sh - shell_begin))];
+          }
+        }
+        const std::size_t spin_atom =
+            static_cast<std::size_t>(spin_host.atom_offsets[sys] + ch * phys_atoms + la);
+        CHECK(near(spin_qat[spin_atom], expected));
+        if (ch == 0) {
+          CHECK(near(phys_qat[static_cast<std::size_t>(atom_begin + la)], expected));
+        }
+      }
+    }
+  }
+
+  CUDA_CHECK(cudaGraphExecDestroy(executable));
+  CUDA_CHECK(cudaGraphDestroy(captured));
+  CUDA_CHECK(cudaStreamDestroy(stream));
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1757,7 +1906,7 @@ int main() {
     std::fprintf(stderr, "CUDA spin SCC potential Graph failed at line %d\n", status);
     return status;
   }
-  const std::array<int (*)(), 13> tests{{
+  const std::array<int (*)(), 14> tests{{
       test_disabled_null_zero,
       test_one_hot_component_wiring,
       test_inactive_poison_and_bad_mapping_peer_isolation,
@@ -1771,6 +1920,7 @@ int main() {
       test_alias_token_misalignment_and_reset_validation,
       test_canonical_zero_copy_reduction_and_compose,
       test_spin_potential_failure_and_alias_contracts,
+      test_spin_atomic_charge_reduction_and_graph_replay,
   }};
   for (const auto test : tests) {
     const int status = test();
