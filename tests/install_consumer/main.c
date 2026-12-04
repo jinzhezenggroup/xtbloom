@@ -103,6 +103,14 @@ _Static_assert(sizeof(xtbloom_request_info_t) == XTBLOOM_REQUEST_INFO_V1_SIZE,
                "installed request-info layout must end at ABI v1");
 _Static_assert(offsetof(xtbloom_request_info_t, completion_status) == 12,
                "installed request completion status offset must remain stable");
+_Static_assert(XTBLOOM_GFN2_SCC_STATE_INFO_V1_SIZE == 80,
+               "installed GFN2 SCC state-info ABI-v1 image must remain 80 bytes");
+_Static_assert(XTBLOOM_GFN2_SCC_STATE_VIEW_V1_SIZE == 224,
+               "installed GFN2 SCC state-view ABI-v1 image must remain 224 bytes");
+_Static_assert(XTBLOOM_GFN2_SCC_STATE_EXPORT_V1_SIZE == 224,
+               "installed GFN2 SCC state-export ABI-v1 image must remain 224 bytes");
+_Static_assert(XTBLOOM_GFN2_SCC_OBSERVATION_V1_SIZE == 184,
+               "installed GFN2 SCC observation ABI-v1 image must remain 184 bytes");
 
 /* Prove that an external C consumer can own and inspect the additive request
  * ABI without any CUDA headers. CPU enqueue is an explicit capability probe:
@@ -281,6 +289,60 @@ static int run_installed_native_lattice_refusal(xtbloom_context_t* context) {
   return 0;
 }
 
+static int run_installed_gfn2_scc_smoke(xtbloom_context_t* context) {
+  const int64_t atom_offsets[] = {0, 2};
+  const int32_t atomic_numbers[] = {1, 1};
+  const double positions[] = {-0.70, 0.0, 0.0, 0.70, 0.0, 0.0};
+  const double molecular_charges[] = {0.0};
+  const int32_t unpaired_electrons[] = {0};
+
+  xtbloom_batch_t batch;
+  xtbloom_compute_options_t options;
+  xtbloom_gfn2_scc_state_info_t info;
+  xtbloom_gfn2_scc_state_view_t view;
+  xtbloom_gfn2_scc_state_export_t exported;
+  xtbloom_gfn2_scc_observation_t observation;
+  if (xtbloom_batch_init(&batch, sizeof(batch)) != XTBLOOM_STATUS_SUCCESS ||
+      xtbloom_compute_options_init(&options, sizeof(options)) != XTBLOOM_STATUS_SUCCESS ||
+      xtbloom_gfn2_scc_state_info_init(&info, sizeof(info)) != XTBLOOM_STATUS_SUCCESS ||
+      xtbloom_gfn2_scc_state_view_init(&view, sizeof(view)) != XTBLOOM_STATUS_SUCCESS ||
+      xtbloom_gfn2_scc_state_export_init(&exported, sizeof(exported)) != XTBLOOM_STATUS_SUCCESS ||
+      xtbloom_gfn2_scc_observation_init(&observation, sizeof(observation)) !=
+          XTBLOOM_STATUS_SUCCESS) {
+    return 50;
+  }
+  batch.batch_size = 1;
+  batch.total_atoms = 2;
+  batch.atom_offsets = input_buffer(atom_offsets, sizeof(atom_offsets));
+  batch.atomic_numbers = input_buffer(atomic_numbers, sizeof(atomic_numbers));
+  batch.positions = input_buffer(positions, sizeof(positions));
+  batch.molecular_charges = input_buffer(molecular_charges, sizeof(molecular_charges));
+  batch.unpaired_electrons = input_buffer(unpaired_electrons, sizeof(unpaired_electrons));
+  options.flags = XTBLOOM_COMPUTE_ENERGY;
+
+  const xtbloom_buffer_t empty = {NULL, 0, XTBLOOM_MEMORY_HOST, 0};
+  if (xtbloom_gfn2_scc_query_state_info(&batch, &options, &info, empty, empty, empty) !=
+          XTBLOOM_STATUS_SUCCESS ||
+      info.total_shells != 2 || info.total_orbitals != 2 || info.representation_hash == 0u) {
+    return 51;
+  }
+  if (xtbloom_context_get_backend(context) == XTBLOOM_BACKEND_CUDA) {
+    xtbloom_batch_result_t result;
+    if (xtbloom_batch_result_init(&result, sizeof(result)) != XTBLOOM_STATUS_SUCCESS) {
+      return 52;
+    }
+    double energy_canary = 42.25;
+    result.flags = 0x11223344u;
+    result.energies = output_buffer(&energy_canary, sizeof(energy_canary));
+    if (xtbloom_compute_gfn2_scc(context, &batch, &options, NULL, &result, NULL, NULL) !=
+            XTBLOOM_STATUS_NOT_SUPPORTED ||
+        energy_canary != 42.25 || result.flags != 0x11223344u) {
+      return 53;
+    }
+  }
+  return 0;
+}
+
 /* Exercise actual inference through the installed C ABI without requiring a
  * CUDA compiler in the external consumer: the CUDA backend stages these host
  * descriptors and publishes the host result through its public transaction. */
@@ -455,6 +517,70 @@ static int run_installed_inference(xtbloom_context_t* context, const char* mode_
         return 11;
       }
     }
+    if (xtbloom_context_get_backend(context) == XTBLOOM_BACKEND_CPU) {
+      double export_qsh[2] = {NAN, NAN};
+      double export_dip[6] = {NAN, NAN, NAN, NAN, NAN, NAN};
+      double export_quad[12];
+      memset(export_quad, 0, sizeof(export_quad));
+      xtbloom_gfn2_scc_state_export_t exported;
+      if (xtbloom_gfn2_scc_state_export_init(&exported, sizeof(exported)) !=
+          XTBLOOM_STATUS_SUCCESS) {
+        return 54;
+      }
+      exported.shell_charges = output_buffer(export_qsh, sizeof(export_qsh));
+      exported.atomic_dipoles = output_buffer(export_dip, sizeof(export_dip));
+      exported.atomic_quadrupoles = output_buffer(export_quad, sizeof(export_quad));
+      double tx_energy = NAN;
+      int32_t tx_iters = -1;
+      uint8_t tx_conv = 0;
+      xtbloom_status_t tx_status = XTBLOOM_STATUS_INTERNAL_ERROR;
+      xtbloom_batch_result_t tx_result;
+      if (xtbloom_batch_result_init(&tx_result, sizeof(tx_result)) != XTBLOOM_STATUS_SUCCESS) {
+        return 54;
+      }
+      tx_result.energies = output_buffer(&tx_energy, sizeof(tx_energy));
+      tx_result.scc_iterations = output_buffer(&tx_iters, sizeof(tx_iters));
+      tx_result.scc_converged = output_buffer(&tx_conv, sizeof(tx_conv));
+      tx_result.per_system_status = output_buffer(&tx_status, sizeof(tx_status));
+      if (xtbloom_compute_gfn2_scc(context, &batch, &options, NULL, &tx_result, &exported, NULL) !=
+              XTBLOOM_STATUS_SUCCESS ||
+          exported.valid != 1u || tx_conv != 1u || !isfinite(tx_energy)) {
+        fprintf(stderr, "installed CPU GFN2 SCC export failed: %s\n", xtbloom_get_last_error());
+        return 55;
+      }
+      xtbloom_gfn2_scc_state_view_t replay;
+      xtbloom_gfn2_scc_observation_t obs;
+      if (xtbloom_gfn2_scc_state_view_init(&replay, sizeof(replay)) != XTBLOOM_STATUS_SUCCESS ||
+          xtbloom_gfn2_scc_observation_init(&obs, sizeof(obs)) != XTBLOOM_STATUS_SUCCESS) {
+        return 56;
+      }
+      replay.schema_version = exported.schema_version;
+      replay.model = exported.model;
+      replay.batch_size = exported.batch_size;
+      replay.total_atoms = exported.total_atoms;
+      replay.total_shells = exported.total_shells;
+      replay.total_orbitals = exported.total_orbitals;
+      replay.total_spin_shells = exported.total_spin_shells;
+      replay.total_spin_atoms = exported.total_spin_atoms;
+      replay.representation_hash = exported.representation_hash;
+      replay.shell_charges = input_buffer(export_qsh, sizeof(export_qsh));
+      replay.atomic_dipoles = input_buffer(export_dip, sizeof(export_dip));
+      replay.atomic_quadrupoles = input_buffer(export_quad, sizeof(export_quad));
+      double rms1 = 1.0;
+      obs.first_residual_rms = output_buffer(&rms1, sizeof(rms1));
+      double replay_energy = NAN;
+      tx_result.energies = output_buffer(&replay_energy, sizeof(replay_energy));
+      tx_iters = -1;
+      tx_conv = 0;
+      tx_status = XTBLOOM_STATUS_INTERNAL_ERROR;
+      if (xtbloom_compute_gfn2_scc(context, &batch, &options, &replay, &tx_result, NULL, &obs) !=
+              XTBLOOM_STATUS_SUCCESS ||
+          tx_conv != 1u || !(rms1 < options.charge_tolerance) ||
+          !(fabs(replay_energy - tx_energy) < options.energy_tolerance)) {
+        fprintf(stderr, "installed CPU GFN2 SCC replay failed: %s\n", xtbloom_get_last_error());
+        return 57;
+      }
+    }
   }
 
   /* Exercise the installed fixed-topology plan and workspace-query ABI. */
@@ -610,6 +736,14 @@ int main(int argc, char** argv) {
             xtbloom_get_last_error());
     xtbloom_context_destroy(context);
     return request_status;
+  }
+
+  const int gfn2_scc_smoke_status = run_installed_gfn2_scc_smoke(context);
+  if (gfn2_scc_smoke_status != 0) {
+    fprintf(stderr, "installed GFN2 SCC smoke failed (%d): %s\n", gfn2_scc_smoke_status,
+            xtbloom_get_last_error());
+    xtbloom_context_destroy(context);
+    return gfn2_scc_smoke_status;
   }
 
   int inference_status = 0;

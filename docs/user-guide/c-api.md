@@ -412,3 +412,43 @@ includes the CPU ISA selected when the context was created and is not a
 CPU/CUDA, cross-ISA, or cross-provider/toolkit/architecture equivalence
 promise. All three mixer fields and the determinism tag are part of fixed-plan,
 cache/Graph, and strict-WARM identity.
+
+## GFN2 SCC initial-state transactions
+
+Callers that construct or export reduced electronic states across independent
+contexts (such as ML initial-guess models or cross-context checkpoints) can use
+the additive CPU FP64 GFN2 molecular transaction ABI:
+
+- `xtbloom_gfn2_scc_query_state_info` validates a nonperiodic host batch and
+  `XTBLOOM_MODEL_GFN2_XTB` compute options without requiring a context or BLAS
+  provider, returning `xtbloom_gfn2_scc_state_info_t` (`total_shells`,
+  `total_orbitals`, `total_spin_shells`, `total_spin_atoms`,
+  `total_hamiltonian_elements`, and `representation_hash`) plus optional
+  `shell_offsets`, `orbital_offsets`, and `valence_electrons` host buffers.
+- `xtbloom_compute_gfn2_scc` executes one synchronous CPU FP64 nonperiodic GFN2
+  batch with optional `initial_state` (`xtbloom_gfn2_scc_state_view_t`),
+  optional `exported_state` (`xtbloom_gfn2_scc_state_export_t`), and optional
+  read-only iteration-1 diagnostics (`xtbloom_gfn2_scc_observation_t`).
+
+Under `XTBLOOM_GFN2_SCC_STATE_SCHEMA_REDUCED_V1`, all state buffers use
+`XTBLOOM_MEMORY_HOST` and tblite's charge/magnetization convention:
+
+- Channel 0 stores partial shell charges `q_sh = n0_sh - (P S)_sh` in `e`
+  (`total_spin_shells` doubles), atomic dipoles in `bohr * e` (`[x, y, z]`,
+  `total_spin_atoms * 3` doubles), and traceless atomic quadrupoles in
+  `bohr^2 * e` (`[xx, xy, yy, xz, yz, zz]`, `total_spin_atoms * 6` doubles).
+- Unrestricted systems (`spin_channels == 2`) store spin-magnetization shell
+  populations and multipole channels immediately after channel 0 for each
+  system. Atomic charges `q_at` are deterministically summed from `q_sh` before
+  iteration-1 potential and AO Hamiltonian construction.
+- `representation_hash` binds `schema_version`, `model`, unit/component
+  ordering, ragged atom/shell/orbital offsets, atomic numbers, shell `(n, l)`
+  ordering, `molecular_charges`, `unpaired_electrons`, resolved `spin_channels`,
+  and valence electron counts while remaining invariant to pure Cartesian
+  geometry updates.
+- Supplying `initial_state` requires `XTBLOOM_SCC_START_FRESH`. Any schema,
+  extent, offset, hash, aliasing, or non-finite input violation fails closed
+  with `XTBLOOM_STATUS_INVALID_ARGUMENT` before touching caller outputs or
+  invalidating an existing `WARM` checkpoint. Non-CPU contexts, `GFN1`, periodic
+  cells, periodic `b + A*q` operators, and `XTBLOOM_CPU_PRECISION=adaptive`
+  return `XTBLOOM_STATUS_NOT_SUPPORTED`.

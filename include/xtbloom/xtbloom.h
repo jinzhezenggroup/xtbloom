@@ -225,6 +225,10 @@ enum xtbloom_periodic_axes_value {
       XTBLOOM_PERIODIC_AXIS_Z
 };
 
+/* Schema version tags for caller-owned GFN2 SCC reduced electronic states. */
+typedef int32_t xtbloom_gfn2_scc_state_schema_t;
+enum xtbloom_gfn2_scc_state_schema_value { XTBLOOM_GFN2_SCC_STATE_SCHEMA_REDUCED_V1 = 1 };
+
 /*
  * One attachment of an external interaction to one batch item.
  *
@@ -272,6 +276,8 @@ static_assert(sizeof(xtbloom_interaction_type_t) == sizeof(int32_t),
               "xtbloom_interaction_type_t must be 32-bit");
 static_assert(sizeof(xtbloom_periodic_axes_t) == sizeof(int32_t),
               "xtbloom_periodic_axes_t must be 32-bit");
+static_assert(sizeof(xtbloom_gfn2_scc_state_schema_t) == sizeof(int32_t),
+              "xtbloom_gfn2_scc_state_schema_t must be 32-bit");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(xtbloom_status_t) == sizeof(int32_t), "xtbloom_status_t must be 32-bit");
 _Static_assert(sizeof(xtbloom_request_state_t) == sizeof(int32_t),
@@ -294,6 +300,8 @@ _Static_assert(sizeof(xtbloom_interaction_type_t) == sizeof(int32_t),
                "xtbloom_interaction_type_t must be 32-bit");
 _Static_assert(sizeof(xtbloom_periodic_axes_t) == sizeof(int32_t),
                "xtbloom_periodic_axes_t must be 32-bit");
+_Static_assert(sizeof(xtbloom_gfn2_scc_state_schema_t) == sizeof(int32_t),
+               "xtbloom_gfn2_scc_state_schema_t must be 32-bit");
 #endif
 
 /*
@@ -365,6 +373,10 @@ typedef struct xtbloom_buffer {
 #define XTBLOOM_DETAIL_EXPECTED_BATCH_RESULT_V3_SIZE 304u
 #define XTBLOOM_DETAIL_EXPECTED_DLPACK_SHAPE_OFFSET 40u
 #define XTBLOOM_DETAIL_EXPECTED_DLPACK_VIEW_V1_SIZE 48u
+#define XTBLOOM_DETAIL_EXPECTED_GFN2_SCC_STATE_INFO_V1_SIZE 80u
+#define XTBLOOM_DETAIL_EXPECTED_GFN2_SCC_STATE_VIEW_V1_SIZE 224u
+#define XTBLOOM_DETAIL_EXPECTED_GFN2_SCC_STATE_EXPORT_V1_SIZE 224u
+#define XTBLOOM_DETAIL_EXPECTED_GFN2_SCC_OBSERVATION_V1_SIZE 184u
 #elif UINTPTR_MAX == UINT32_MAX
 #define XTBLOOM_DETAIL_EXPECTED_CONTEXT_OPTIONS_V1_SIZE 28u
 #define XTBLOOM_DETAIL_EXPECTED_BUFFER_SIZE 16u
@@ -390,6 +402,10 @@ typedef struct xtbloom_buffer {
 #define XTBLOOM_DETAIL_EXPECTED_BATCH_RESULT_V3_SIZE 208u
 #define XTBLOOM_DETAIL_EXPECTED_DLPACK_SHAPE_OFFSET 36u
 #define XTBLOOM_DETAIL_EXPECTED_DLPACK_VIEW_V1_SIZE 40u
+#define XTBLOOM_DETAIL_EXPECTED_GFN2_SCC_STATE_INFO_V1_SIZE 80u
+#define XTBLOOM_DETAIL_EXPECTED_GFN2_SCC_STATE_VIEW_V1_SIZE 176u
+#define XTBLOOM_DETAIL_EXPECTED_GFN2_SCC_STATE_EXPORT_V1_SIZE 176u
+#define XTBLOOM_DETAIL_EXPECTED_GFN2_SCC_OBSERVATION_V1_SIZE 128u
 #endif
 
 #if defined(__cplusplus)
@@ -1142,6 +1158,162 @@ XTBLOOM_DETAIL_ABI_ASSERT(sizeof(xtbloom_dlpack_view_t) == XTBLOOM_DLPACK_VIEW_V
                           "xtbloom_dlpack_view_t must not add trailing ABI padding");
 #endif
 
+/*
+ * Caller-owned GFN2-xTB SCC reduced initial-state transaction (CPU FP64,
+ * nonperiodic molecular batches).
+ *
+ * The native GFN2 Broyden SCC mixer vector consists of per-spin-channel shell
+ * partial charges, atomic dipoles, and traceless atomic quadrupoles in tblite's
+ * charge/magnetization convention:
+ * - Channel 0 stores partial shell charges q_sh = n0_sh - (P S)_sh in
+ *   elementary-charge units e, atomic dipoles in bohr * e ([x, y, z]), and
+ *   traceless atomic quadrupoles in bohr^2 * e ([xx, xy, yy, xz, yz, zz]).
+ * - When spin_channels[s] == 2, channel 1 stores spin-magnetization shell
+ *   populations (p_alpha - p_beta) and spin multipole channels.
+ * - Atomic charges q_at are deterministically reconstructed from q_sh before
+ *   the first native SCC potential and Hamiltonian construction.
+ *
+ * representation_hash deterministically binds schema_version, model, unit and
+ * multipole component conventions, ragged atom/shell/orbital offsets, element
+ * numbers, GFN2 shell (n, l) ordering, molecular_charges, unpaired_electrons,
+ * resolved spin_channels, and valence electron counts. Any mismatch or
+ * non-finite state value fails closed with XTBLOOM_STATUS_INVALID_ARGUMENT
+ * before caller output buffers or retained context checkpoints change.
+ */
+typedef struct xtbloom_gfn2_scc_state_info {
+  uint32_t struct_size;
+  uint32_t api_version;
+  xtbloom_gfn2_scc_state_schema_t schema_version;
+  xtbloom_model_t model;
+  int64_t batch_size;
+  int64_t total_atoms;
+  int64_t total_shells;
+  int64_t total_orbitals;
+  int64_t total_spin_shells;
+  int64_t total_spin_atoms;
+  int64_t total_hamiltonian_elements;
+  uint64_t representation_hash;
+} xtbloom_gfn2_scc_state_info_t;
+
+#define XTBLOOM_GFN2_SCC_STATE_INFO_V1_SIZE \
+  (offsetof(xtbloom_gfn2_scc_state_info_t, representation_hash) + sizeof(uint64_t))
+
+typedef struct xtbloom_gfn2_scc_state_view {
+  uint32_t struct_size;
+  uint32_t api_version;
+  xtbloom_gfn2_scc_state_schema_t schema_version;
+  xtbloom_model_t model;
+  int64_t batch_size;
+  int64_t total_atoms;
+  int64_t total_shells;
+  int64_t total_orbitals;
+  int64_t total_spin_shells;
+  int64_t total_spin_atoms;
+  uint64_t representation_hash;
+  uint32_t flags;
+  uint32_t reserved;
+  /* Optional explicit identity cross-check host buffers ([batch_size + 1]
+   * int64_t shell/orbital offsets and [batch_size] double valence electrons). */
+  xtbloom_const_buffer_t shell_offsets;
+  xtbloom_const_buffer_t orbital_offsets;
+  xtbloom_const_buffer_t valence_electrons;
+  /* Required caller-owned host buffers (batch_size >= 1):
+   * shell_charges [total_spin_shells] double,
+   * atomic_dipoles [total_spin_atoms * 3] double,
+   * atomic_quadrupoles [total_spin_atoms * 6] double. */
+  xtbloom_const_buffer_t shell_charges;
+  xtbloom_const_buffer_t atomic_dipoles;
+  xtbloom_const_buffer_t atomic_quadrupoles;
+} xtbloom_gfn2_scc_state_view_t;
+
+#define XTBLOOM_GFN2_SCC_STATE_VIEW_V1_SIZE \
+  (offsetof(xtbloom_gfn2_scc_state_view_t, atomic_quadrupoles) + sizeof(xtbloom_const_buffer_t))
+
+typedef struct xtbloom_gfn2_scc_state_export {
+  uint32_t struct_size;
+  uint32_t api_version;
+  xtbloom_gfn2_scc_state_schema_t schema_version;
+  xtbloom_model_t model;
+  int64_t batch_size;
+  int64_t total_atoms;
+  int64_t total_shells;
+  int64_t total_orbitals;
+  int64_t total_spin_shells;
+  int64_t total_spin_atoms;
+  uint64_t representation_hash;
+  /* Set to 1 iff every member of the batch converged; 0 otherwise (failed
+   * members' exported floating-point slices are filled with quiet NaNs). */
+  uint32_t valid;
+  uint32_t reserved;
+  /* Optional caller-owned host metadata outputs (populated when non-empty). */
+  xtbloom_buffer_t shell_offsets;
+  xtbloom_buffer_t orbital_offsets;
+  xtbloom_buffer_t valence_electrons;
+  /* Required caller-owned host state outputs (batch_size >= 1). */
+  xtbloom_buffer_t shell_charges;
+  xtbloom_buffer_t atomic_dipoles;
+  xtbloom_buffer_t atomic_quadrupoles;
+} xtbloom_gfn2_scc_state_export_t;
+
+#define XTBLOOM_GFN2_SCC_STATE_EXPORT_V1_SIZE \
+  (offsetof(xtbloom_gfn2_scc_state_export_t, atomic_quadrupoles) + sizeof(xtbloom_buffer_t))
+
+/* Optional read-only iteration-1 diagnostic observer. Supplying any subset of
+ * host buffers records the initial state consumed by SCC iteration 1, the
+ * first native AO Hamiltonian before diagonalization, and the iteration-1
+ * Broyden RMS/maximum residuals without altering the Hamiltonian or energy. */
+typedef struct xtbloom_gfn2_scc_observation {
+  uint32_t struct_size;
+  uint32_t api_version;
+  uint32_t flags;
+  uint32_t reserved;
+  xtbloom_buffer_t consumed_shell_charges;
+  xtbloom_buffer_t consumed_atomic_charges;
+  xtbloom_buffer_t consumed_atomic_dipoles;
+  xtbloom_buffer_t consumed_atomic_quadrupoles;
+  xtbloom_buffer_t first_hamiltonian;
+  xtbloom_buffer_t first_residual_rms;
+  xtbloom_buffer_t first_residual_max;
+} xtbloom_gfn2_scc_observation_t;
+
+#define XTBLOOM_GFN2_SCC_OBSERVATION_V1_SIZE \
+  (offsetof(xtbloom_gfn2_scc_observation_t, first_residual_max) + sizeof(xtbloom_buffer_t))
+
+#if defined(XTBLOOM_DETAIL_ABI_ASSERT) && defined(XTBLOOM_DETAIL_EXPECTED_BUFFER_SIZE)
+XTBLOOM_DETAIL_ABI_ASSERT(offsetof(xtbloom_gfn2_scc_state_info_t, representation_hash) == 72u,
+                          "xtbloom_gfn2_scc_state_info_t representation_hash must start at 72");
+XTBLOOM_DETAIL_ABI_ASSERT(XTBLOOM_GFN2_SCC_STATE_INFO_V1_SIZE ==
+                              XTBLOOM_DETAIL_EXPECTED_GFN2_SCC_STATE_INFO_V1_SIZE,
+                          "xtbloom_gfn2_scc_state_info_t image must remain 80 bytes");
+XTBLOOM_DETAIL_ABI_ASSERT(sizeof(xtbloom_gfn2_scc_state_info_t) ==
+                              XTBLOOM_GFN2_SCC_STATE_INFO_V1_SIZE,
+                          "xtbloom_gfn2_scc_state_info_t must not add trailing ABI padding");
+XTBLOOM_DETAIL_ABI_ASSERT(offsetof(xtbloom_gfn2_scc_state_view_t, shell_offsets) == 80u,
+                          "xtbloom_gfn2_scc_state_view_t buffers must start at byte 80");
+XTBLOOM_DETAIL_ABI_ASSERT(XTBLOOM_GFN2_SCC_STATE_VIEW_V1_SIZE ==
+                              XTBLOOM_DETAIL_EXPECTED_GFN2_SCC_STATE_VIEW_V1_SIZE,
+                          "xtbloom_gfn2_scc_state_view_t image must match pointer width");
+XTBLOOM_DETAIL_ABI_ASSERT(sizeof(xtbloom_gfn2_scc_state_view_t) ==
+                              XTBLOOM_GFN2_SCC_STATE_VIEW_V1_SIZE,
+                          "xtbloom_gfn2_scc_state_view_t must not add trailing ABI padding");
+XTBLOOM_DETAIL_ABI_ASSERT(offsetof(xtbloom_gfn2_scc_state_export_t, shell_offsets) == 80u,
+                          "xtbloom_gfn2_scc_state_export_t buffers must start at byte 80");
+XTBLOOM_DETAIL_ABI_ASSERT(XTBLOOM_GFN2_SCC_STATE_EXPORT_V1_SIZE ==
+                              XTBLOOM_DETAIL_EXPECTED_GFN2_SCC_STATE_EXPORT_V1_SIZE,
+                          "xtbloom_gfn2_scc_state_export_t image must match pointer width");
+XTBLOOM_DETAIL_ABI_ASSERT(sizeof(xtbloom_gfn2_scc_state_export_t) ==
+                              XTBLOOM_GFN2_SCC_STATE_EXPORT_V1_SIZE,
+                          "xtbloom_gfn2_scc_state_export_t must not add trailing ABI padding");
+XTBLOOM_DETAIL_ABI_ASSERT(offsetof(xtbloom_gfn2_scc_observation_t, consumed_shell_charges) == 16u,
+                          "xtbloom_gfn2_scc_observation_t buffers must start at byte 16");
+XTBLOOM_DETAIL_ABI_ASSERT(XTBLOOM_GFN2_SCC_OBSERVATION_V1_SIZE ==
+                              XTBLOOM_DETAIL_EXPECTED_GFN2_SCC_OBSERVATION_V1_SIZE,
+                          "xtbloom_gfn2_scc_observation_t image must match pointer width");
+XTBLOOM_DETAIL_ABI_ASSERT(sizeof(xtbloom_gfn2_scc_observation_t) ==
+                              XTBLOOM_GFN2_SCC_OBSERVATION_V1_SIZE,
+                          "xtbloom_gfn2_scc_observation_t must not add trailing ABI padding");
+#endif
+
 #undef XTBLOOM_DETAIL_ABI_ASSERT
 #undef XTBLOOM_DETAIL_EXPECTED_CONTEXT_OPTIONS_V1_SIZE
 #undef XTBLOOM_DETAIL_EXPECTED_BUFFER_SIZE
@@ -1167,6 +1339,10 @@ XTBLOOM_DETAIL_ABI_ASSERT(sizeof(xtbloom_dlpack_view_t) == XTBLOOM_DLPACK_VIEW_V
 #undef XTBLOOM_DETAIL_EXPECTED_BATCH_RESULT_V3_SIZE
 #undef XTBLOOM_DETAIL_EXPECTED_DLPACK_SHAPE_OFFSET
 #undef XTBLOOM_DETAIL_EXPECTED_DLPACK_VIEW_V1_SIZE
+#undef XTBLOOM_DETAIL_EXPECTED_GFN2_SCC_STATE_INFO_V1_SIZE
+#undef XTBLOOM_DETAIL_EXPECTED_GFN2_SCC_STATE_VIEW_V1_SIZE
+#undef XTBLOOM_DETAIL_EXPECTED_GFN2_SCC_STATE_EXPORT_V1_SIZE
+#undef XTBLOOM_DETAIL_EXPECTED_GFN2_SCC_OBSERVATION_V1_SIZE
 
 XTBLOOM_API xtbloom_status_t
 xtbloom_result_owner_options_init(xtbloom_result_owner_options_t* options, size_t struct_size);
@@ -1188,6 +1364,45 @@ XTBLOOM_API void xtbloom_result_owner_release(xtbloom_result_owner_t* owner);
 XTBLOOM_API xtbloom_status_t xtbloom_result_owner_export_dltensor(
     const xtbloom_result_owner_t* owner, const xtbloom_dlpack_view_t* view, int version,
     void** out_managed);
+
+XTBLOOM_API xtbloom_status_t xtbloom_gfn2_scc_state_info_init(xtbloom_gfn2_scc_state_info_t* info,
+                                                              size_t struct_size);
+XTBLOOM_API xtbloom_status_t xtbloom_gfn2_scc_state_view_init(xtbloom_gfn2_scc_state_view_t* state,
+                                                              size_t struct_size);
+XTBLOOM_API xtbloom_status_t
+xtbloom_gfn2_scc_state_export_init(xtbloom_gfn2_scc_state_export_t* state, size_t struct_size);
+XTBLOOM_API xtbloom_status_t
+xtbloom_gfn2_scc_observation_init(xtbloom_gfn2_scc_observation_t* observation, size_t struct_size);
+
+/*
+ * Query the canonical GFN2 SCC reduced-state extents and representation_hash
+ * for one nonperiodic host batch and compute policy. Optional host buffers
+ * shell_offsets ([batch_size + 1] int64_t), orbital_offsets ([batch_size + 1]
+ * int64_t), and valence_electrons ([batch_size] double) are populated when
+ * active and left untouched when empty (NULL, 0).
+ */
+XTBLOOM_API xtbloom_status_t xtbloom_gfn2_scc_query_state_info(
+    const xtbloom_batch_t* batch, const xtbloom_compute_options_t* options,
+    xtbloom_gfn2_scc_state_info_t* info, xtbloom_buffer_t shell_offsets,
+    xtbloom_buffer_t orbital_offsets, xtbloom_buffer_t valence_electrons);
+
+/*
+ * Execute a synchronous nonperiodic CPU FP64 GFN2-xTB inference with optional
+ * caller-owned reduced initial-state import (initial_state), converged-state
+ * export (exported_state), and read-only iteration-1 observation (observation).
+ *
+ * When initial_state != NULL, options->scc_start_mode must be
+ * XTBLOOM_SCC_START_FRESH; the validated state seeds SCC iteration 1 before the
+ * first native Hamiltonian construction. When initial_state == NULL, standard
+ * FRESH or strict WARM semantics apply unchanged. Accepted calls invalidate any
+ * previous context WARM checkpoint at execution start and record a new
+ * checkpoint iff all batch members converge.
+ */
+XTBLOOM_API xtbloom_status_t xtbloom_compute_gfn2_scc(
+    xtbloom_context_t* context, const xtbloom_batch_t* batch,
+    const xtbloom_compute_options_t* options, const xtbloom_gfn2_scc_state_view_t* initial_state,
+    xtbloom_batch_result_t* result, xtbloom_gfn2_scc_state_export_t* exported_state,
+    xtbloom_gfn2_scc_observation_t* observation);
 
 #ifdef __cplusplus
 } /* extern "C" */
