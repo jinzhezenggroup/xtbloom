@@ -186,11 +186,23 @@ int test_public_api_allocation_failures() {
   batch.unpaired_electrons = {uhf, sizeof(uhf), XTBLOOM_MEMORY_HOST, 0};
   compute_options.flags = XTBLOOM_COMPUTE_ENERGY;
 
-  for (std::size_t skip : {0u, 1u, 2u}) {
+  /* Sites 0 (ModelPlan) and 1 (CpuWorkerPool) run before LP64 provider loading.
+   * Site 2 (public xtbloom_plan_t handle wrapper) runs after prepare_plan, so in
+   * builds without an LP64 BLAS/LAPACK runtime it returns BACKEND_UNAVAILABLE
+   * before reaching the wrapper allocation. */
+  for (std::size_t skip : {0u, 1u}) {
     FaultGuard guard(skip);
     xtbloom_plan_t* plan = reinterpret_cast<xtbloom_plan_t*>(0x1);
     CHECK(xtbloom_plan_create(ctx, &batch, &compute_options, &plan) ==
           XTBLOOM_STATUS_ALLOCATION_FAILED);
+    CHECK(plan == nullptr);
+  }
+  {
+    FaultGuard guard(2u);
+    xtbloom_plan_t* plan = reinterpret_cast<xtbloom_plan_t*>(0x1);
+    const xtbloom_status_t plan_status = xtbloom_plan_create(ctx, &batch, &compute_options, &plan);
+    CHECK(plan_status == XTBLOOM_STATUS_ALLOCATION_FAILED ||
+          plan_status == XTBLOOM_STATUS_BACKEND_UNAVAILABLE);
     CHECK(plan == nullptr);
   }
 

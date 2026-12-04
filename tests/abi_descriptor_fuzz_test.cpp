@@ -167,9 +167,10 @@ int fuzz_batch_and_compute_descriptors(xtbloom_context_t* cpu_ctx, std::mt19937_
         result.forces.size_bytes = sizeof(sentinel_forces);
         break;
       case 11:
-        /* Out-of-range atomic number or negative batch count. */
+        /* Invalid spin_channels tag or negative batch count (both caught at the
+         * provider-independent descriptor validation boundary). */
         if (iter % 2 == 0) {
-          atomic_numbers[0] = 119;
+          options.scc_start_mode = static_cast<xtbloom_scc_start_mode_t>(iter % 4 == 0 ? 0 : 99);
         } else {
           batch.batch_size = -1;
         }
