@@ -1025,6 +1025,17 @@ cudaError_t validate_force_binding(const Gfn2EnergyForceExecutionDevicePlan& pla
                         gfn1 ? plan.classical_plan.gfn1_correction.halogen_donor_elements : 0) &&
         live_ranges.add(plan.classical_plan.gfn1_correction.halogen_acceptor,
                         gfn1 ? plan.classical_plan.gfn1_correction.halogen_acceptor_elements : 0) &&
+        live_ranges.add(plan.classical_plan.gfn1_correction.atomic_numbers,
+                        gfn1 ? plan.classical_plan.gfn1_correction.atomic_number_elements : 0) &&
+        live_ranges.add(plan.classical_plan.gfn1_correction.d3_table.elements,
+                        gfn1 ? plan.classical_plan.gfn1_correction.d3_table.element_count : 0) &&
+        live_ranges.add(plan.classical_plan.gfn1_correction.d3_table.pairs,
+                        gfn1 ? plan.classical_plan.gfn1_correction.d3_table.pair_count : 0) &&
+        live_ranges.add(
+            plan.classical_plan.gfn1_correction.d3_table.reference_c6,
+            gfn1 ? plan.classical_plan.gfn1_correction.d3_table.reference_c6_count : 0) &&
+        live_ranges.add(plan.classical_plan.gfn1_correction.d3_table.r4r2,
+                        gfn1 ? plan.classical_plan.gfn1_correction.d3_table.element_count : 0) &&
         live_ranges.add(plan.classical_plan.es2_batch.batch_shell_offsets,
                         classical_es2 ? batch_size + 1 : 0) &&
         live_ranges.add(plan.classical_plan.es2_batch.atom_shell_offsets,

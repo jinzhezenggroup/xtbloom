@@ -289,7 +289,8 @@ xtbloom_status_t build_alpb_polar_matrix_cpu(std::int64_t atom_count, const doub
 
 xtbloom_status_t evaluate_alpb_polar_cpu(std::int64_t atom_count, const double* matrix,
                                          const double* atomic_charges, double* atomic_potentials,
-                                         double* energy, std::string& error) {
+                                         double* energy, AlpbPolarWorkspace& workspace,
+                                         std::string& error) {
   if (!representable_atom_count(atom_count)) {
     error = "ALPB polar evaluation requires a nonnegative, representable atom count";
     return XTBLOOM_STATUS_INVALID_ARGUMENT;
@@ -319,7 +320,10 @@ xtbloom_status_t evaluate_alpb_polar_cpu(std::int64_t atom_count, const double* 
   }
 
   try {
-    std::vector<double> candidate_potentials(count);
+    if (workspace.scratch.size() < count) {
+      workspace.scratch.resize(count);
+    }
+    double* candidate_potentials = workspace.scratch.data();
     double polar_energy = 0.0;
     for (std::size_t row = 0; row < count; ++row) {
       double potential = 0.0;
@@ -337,7 +341,7 @@ xtbloom_status_t evaluate_alpb_polar_cpu(std::int64_t atom_count, const double* 
       error = "ALPB polar energy arithmetic exceeded the stable binary64 range";
       return XTBLOOM_STATUS_INVALID_ARGUMENT;
     }
-    std::copy(candidate_potentials.begin(), candidate_potentials.end(), atomic_potentials);
+    std::copy_n(candidate_potentials, count, atomic_potentials);
     *energy = polar_energy;
   } catch (const std::bad_alloc&) {
     error = "failed to allocate transactional ALPB polar potential storage";
@@ -347,11 +351,19 @@ xtbloom_status_t evaluate_alpb_polar_cpu(std::int64_t atom_count, const double* 
   return XTBLOOM_STATUS_SUCCESS;
 }
 
+xtbloom_status_t evaluate_alpb_polar_cpu(std::int64_t atom_count, const double* matrix,
+                                         const double* atomic_charges, double* atomic_potentials,
+                                         double* energy, std::string& error) {
+  AlpbPolarWorkspace workspace;
+  return evaluate_alpb_polar_cpu(atom_count, matrix, atomic_charges, atomic_potentials, energy,
+                                 workspace, error);
+}
+
 xtbloom_status_t add_alpb_polar_gradient_cpu(std::int64_t atom_count, const double* positions,
                                              const double* born_radii, const double* cavity_radii,
                                              const double* atomic_charges,
                                              const AlpbPolarSettings& settings, double* gradients,
-                                             std::string& error) {
+                                             AlpbPolarWorkspace& workspace, std::string& error) {
   xtbloom_status_t status =
       validate_geometry_inputs(atom_count, positions, born_radii, cavity_radii, settings, error);
   if (status != XTBLOOM_STATUS_SUCCESS) {
@@ -401,7 +413,12 @@ xtbloom_status_t add_alpb_polar_gradient_cpu(std::int64_t atom_count, const doub
   const double dielectric_scale = (inverse_dielectric - 1.0) / (1.0 + alpha_beta);
 
   try {
-    std::vector<double> candidate(gradients, gradients + count * 3u);
+    const std::size_t gradient_elements = count * 3u;
+    if (workspace.scratch.size() < gradient_elements) {
+      workspace.scratch.resize(gradient_elements);
+    }
+    double* candidate = workspace.scratch.data();
+    std::copy_n(gradients, gradient_elements, candidate);
     for (std::size_t first = 0; first < count; ++first) {
       for (std::size_t second = 0; second < first; ++second) {
         const double dx = positions[first * 3u] - positions[second * 3u];
@@ -471,13 +488,13 @@ xtbloom_status_t add_alpb_polar_gradient_cpu(std::int64_t atom_count, const doub
         candidate[atom * 3u + 2u] += scale * (inverse_trace * z - inverse_z);
       }
     }
-    for (const double component : candidate) {
-      if (!std::isfinite(component)) {
+    for (std::size_t index = 0; index < gradient_elements; ++index) {
+      if (!std::isfinite(candidate[index])) {
         error = "ALPB polar gradient arithmetic exceeded the stable binary64 range";
         return XTBLOOM_STATUS_INVALID_ARGUMENT;
       }
     }
-    std::copy(candidate.begin(), candidate.end(), gradients);
+    std::copy_n(candidate, gradient_elements, gradients);
   } catch (const std::bad_alloc&) {
     error = "failed to allocate transactional ALPB polar gradient storage";
     return XTBLOOM_STATUS_ALLOCATION_FAILED;
@@ -485,6 +502,16 @@ xtbloom_status_t add_alpb_polar_gradient_cpu(std::int64_t atom_count, const doub
 
   error.clear();
   return XTBLOOM_STATUS_SUCCESS;
+}
+
+xtbloom_status_t add_alpb_polar_gradient_cpu(std::int64_t atom_count, const double* positions,
+                                             const double* born_radii, const double* cavity_radii,
+                                             const double* atomic_charges,
+                                             const AlpbPolarSettings& settings, double* gradients,
+                                             std::string& error) {
+  AlpbPolarWorkspace workspace;
+  return add_alpb_polar_gradient_cpu(atom_count, positions, born_radii, cavity_radii,
+                                     atomic_charges, settings, gradients, workspace, error);
 }
 
 }  // namespace xtbloom::detail::gfn2
