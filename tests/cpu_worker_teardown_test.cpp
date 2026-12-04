@@ -19,6 +19,7 @@
 #endif
 
 #include "runtime/backend.hpp"
+#include "runtime/cpu_worker_pool.hpp"
 #include "runtime/gfn2_cpu_execution.hpp"
 #include "xtbloom/xtbloom.h"
 
@@ -111,6 +112,12 @@ int test_context_model_caches_are_lazy_and_independent() {
         XTBLOOM_STATUS_SUCCESS);
   CHECK(gfn2_context->gfn2_cpu_execution_cache != nullptr);
   CHECK(gfn2_context->gfn1_cpu_execution_cache == nullptr);
+  CHECK(gfn2_context->cpu_worker_pool != nullptr);
+  const auto* shared_pool = gfn2_context->cpu_worker_pool.get();
+  CHECK(xtbloom::detail::ensure_gfn1_cpu_execution_cache(*gfn2_context, error) ==
+        XTBLOOM_STATUS_SUCCESS);
+  CHECK(gfn2_context->gfn1_cpu_execution_cache != nullptr);
+  CHECK(gfn2_context->cpu_worker_pool.get() == shared_pool);
   delete gfn2_context;
 
   xtbloom::detail::Context* gfn1_context = nullptr;
@@ -204,6 +211,50 @@ int run_context(std::int32_t cpu_threads, bool expect_background_worker) {
   return 0;
 }
 
+int test_context_shares_one_worker_pool_across_models_and_plans() {
+  xtbloom::detail::reset_gfn2_cpu_worker_teardown_test_counters();
+  ContextHandle context = make_cpu_context(4);
+  CHECK(context != nullptr);
+
+  TwoSystemBatch gfn2_batch;
+  CHECK(xtbloom_compute(context.get(), &gfn2_batch.batch, &gfn2_batch.options,
+                        &gfn2_batch.result) == XTBLOOM_STATUS_SUCCESS);
+  TwoSystemBatch gfn1_batch;
+  gfn1_batch.options.model = XTBLOOM_MODEL_GFN1_XTB;
+  CHECK(xtbloom_compute(context.get(), &gfn1_batch.batch, &gfn1_batch.options,
+                        &gfn1_batch.result) == XTBLOOM_STATUS_SUCCESS);
+
+  std::vector<xtbloom_plan_t*> plans;
+  for (int index = 0; index < 6; ++index) {
+    TwoSystemBatch plan_batch;
+    plan_batch.options.model = (index % 2 == 0) ? XTBLOOM_MODEL_GFN2_XTB : XTBLOOM_MODEL_GFN1_XTB;
+    xtbloom_plan_t* plan = nullptr;
+    CHECK(xtbloom_plan_create(context.get(), &plan_batch.batch, &plan_batch.options, &plan) ==
+          XTBLOOM_STATUS_SUCCESS);
+    CHECK(plan != nullptr);
+    plans.push_back(plan);
+    CHECK(xtbloom_plan_compute(plan, &plan_batch.batch, &plan_batch.options, &plan_batch.result) ==
+          XTBLOOM_STATUS_SUCCESS);
+  }
+  for (xtbloom_plan_t* plan : plans) {
+    xtbloom_plan_destroy(plan);
+  }
+
+  const bool provider_needs_cleanup =
+      xtbloom::detail::gfn2_cpu_test_provider_requires_thread_cleanup();
+  const std::size_t expected_workers = xtbloom::detail::resolve_cpu_threads(4) - 1u;
+  context.reset();
+  const std::size_t cleanup_calls = xtbloom::detail::gfn2_cpu_test_background_thread_cleanups();
+  /* With one shared context pool, teardown cleans up at most N-1 worker threads
+   * once instead of multiplying cleanups and OS threads across 8 caches/plans. */
+  if (provider_needs_cleanup) {
+    CHECK(cleanup_calls <= expected_workers);
+  } else {
+    CHECK(cleanup_calls == 0u);
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -230,6 +281,9 @@ int main() {
 #endif
 
   if (const int line = test_context_model_caches_are_lazy_and_independent(); line != 0) {
+    return line;
+  }
+  if (const int line = test_context_shares_one_worker_pool_across_models_and_plans(); line != 0) {
     return line;
   }
 #if defined(__linux__)

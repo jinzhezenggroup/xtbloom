@@ -922,10 +922,12 @@ xtbloom_status_t xtbloom_compute(xtbloom_context_t* context, const xtbloom_batch
       return fail(XTBLOOM_STATUS_INTERNAL_ERROR,
                   "the registered model route has no synchronous executor");
     }
-    if (external_energy_host_staged && options->model != XTBLOOM_MODEL_GFN2_XTB) {
-      return fail(
-          XTBLOOM_STATUS_NOT_SUPPORTED,
-          "the external energy host-staged callback is available only for CUDA GFN2 requests");
+    if ((external_energy_host_staged ||
+         (context->implementation->backend == XTBLOOM_BACKEND_CPU &&
+          context->implementation->external_energy_callback != nullptr)) &&
+        options->model != XTBLOOM_MODEL_GFN2_XTB) {
+      return fail(XTBLOOM_STATUS_NOT_SUPPORTED,
+                  "the external energy callback is available only for GFN2 requests");
     }
     const xtbloom::detail::DescriptorValidationResult availability =
         xtbloom::detail::validate_compute_execution_availability(

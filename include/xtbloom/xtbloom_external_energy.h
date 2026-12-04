@@ -17,11 +17,22 @@
 extern "C" {
 #endif
 
-typedef enum xtbloom_external_energy_phase {
+/* Fixed-width 32-bit phase tag matching xtbloom.h ABI tag rules so C builds
+ * compiled with -fshort-enums remain binary-compatible with C++ callers. */
+typedef int32_t xtbloom_external_energy_phase_t;
+enum xtbloom_external_energy_phase_value {
   XTBLOOM_EXTERNAL_ENERGY_PHASE_POTENTIAL = 0,
   XTBLOOM_EXTERNAL_ENERGY_PHASE_ENERGY = 1,
   XTBLOOM_EXTERNAL_ENERGY_PHASE_FORCE = 2,
-} xtbloom_external_energy_phase_t;
+};
+
+#if defined(__cplusplus)
+static_assert(sizeof(xtbloom_external_energy_phase_t) == sizeof(int32_t),
+              "xtbloom_external_energy_phase_t must be 32-bit");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(xtbloom_external_energy_phase_t) == sizeof(int32_t),
+               "xtbloom_external_energy_phase_t must be 32-bit");
+#endif
 
 /*
  * Callback data are one ragged-batch member in row-major AO order. Density and

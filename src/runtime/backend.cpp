@@ -7,6 +7,7 @@
 #include <new>
 #include <utility>
 
+#include "runtime/cpu_worker_pool.hpp"
 #include "runtime/gfn1_cpu_execution.hpp"
 #include "runtime/gfn2_cpu_execution.hpp"
 #if defined(XTBLOOM_HAS_CUDA)
@@ -139,6 +140,25 @@ xtbloom_status_t create_context(const xtbloom_context_options_t& options, Contex
   return XTBLOOM_STATUS_SUCCESS;
 }
 
+xtbloom_status_t ensure_cpu_worker_pool(Context& context, std::string& error) {
+  if (context.cpu_worker_pool != nullptr) {
+    error.clear();
+    return XTBLOOM_STATUS_SUCCESS;
+  }
+  try {
+    auto pool = std::make_shared<CpuWorkerPool>(resolve_cpu_threads(context.cpu_threads));
+#if defined(XTBLOOM_CPU_WORKER_TEARDOWN_TESTING)
+    pool->set_force_background_claim_for_testing(true);
+#endif
+    context.cpu_worker_pool = std::move(pool);
+  } catch (const std::bad_alloc&) {
+    error = "failed to allocate the context CPU worker pool";
+    return XTBLOOM_STATUS_ALLOCATION_FAILED;
+  }
+  error.clear();
+  return XTBLOOM_STATUS_SUCCESS;
+}
+
 xtbloom_status_t ensure_gfn1_cpu_execution_cache(Context& context, std::string& error) {
   if (context.gfn1_cpu_execution_cache != nullptr) {
     error.clear();
@@ -146,9 +166,18 @@ xtbloom_status_t ensure_gfn1_cpu_execution_cache(Context& context, std::string& 
   }
   try {
     /* The caller holds cpu_transaction_mutex, so first use cannot race another
-     * model call. Lazy construction avoids reserving an unused second worker
-     * pool on every CPU context. */
-    context.gfn1_cpu_execution_cache = std::make_shared<Gfn1CpuExecutionCache>(context.cpu_threads);
+     * model call. Commit the shared worker pool and model cache together so an
+     * allocation failure leaves the context untouched and retryable. */
+    std::shared_ptr<CpuWorkerPool> pool = context.cpu_worker_pool;
+    if (pool == nullptr) {
+      pool = std::make_shared<CpuWorkerPool>(resolve_cpu_threads(context.cpu_threads));
+#if defined(XTBLOOM_CPU_WORKER_TEARDOWN_TESTING)
+      pool->set_force_background_claim_for_testing(true);
+#endif
+    }
+    auto cache = std::make_shared<Gfn1CpuExecutionCache>(pool);
+    context.cpu_worker_pool = std::move(pool);
+    context.gfn1_cpu_execution_cache = std::move(cache);
   } catch (const std::bad_alloc&) {
     error = "failed to allocate the CPU GFN1 execution cache";
     return XTBLOOM_STATUS_ALLOCATION_FAILED;
@@ -163,11 +192,21 @@ xtbloom_status_t ensure_gfn2_cpu_execution_cache(Context& context, std::string& 
     return XTBLOOM_STATUS_SUCCESS;
   }
   try {
-    /* Keep the established GFN2 pool context-owned, but construct it only when
-     * GFN2 is selected so publishing GFN1 does not double every CPU context's
-     * resident thread count. */
-    context.gfn2_cpu_execution_cache = std::make_shared<Gfn2CpuExecutionCache>(
-        context.cpu_threads, context.cpu_isa, context.cpu_precision);
+    std::shared_ptr<CpuWorkerPool> pool = context.cpu_worker_pool;
+    if (pool == nullptr) {
+      pool = std::make_shared<CpuWorkerPool>(resolve_cpu_threads(context.cpu_threads));
+#if defined(XTBLOOM_CPU_WORKER_TEARDOWN_TESTING)
+      pool->set_force_background_claim_for_testing(true);
+#endif
+    }
+    auto cache =
+        std::make_shared<Gfn2CpuExecutionCache>(pool, context.cpu_isa, context.cpu_precision);
+    if (context.cpu_external_energy_trampoline != nullptr) {
+      cache->set_external_energy_callback(context.cpu_external_energy_trampoline,
+                                          context.cpu_external_energy_trampoline_opaque);
+    }
+    context.cpu_worker_pool = std::move(pool);
+    context.gfn2_cpu_execution_cache = std::move(cache);
   } catch (const std::bad_alloc&) {
     error = "failed to allocate the CPU GFN2 execution cache";
     return XTBLOOM_STATUS_ALLOCATION_FAILED;
@@ -186,6 +225,8 @@ xtbloom_status_t set_external_energy_callback(Context& context,
   if (status != XTBLOOM_STATUS_SUCCESS) {
     return status;
   }
+  context.cpu_external_energy_trampoline = callback;
+  context.cpu_external_energy_trampoline_opaque = opaque;
   context.gfn2_cpu_execution_cache->set_external_energy_callback(callback, opaque);
   error.clear();
   return XTBLOOM_STATUS_SUCCESS;

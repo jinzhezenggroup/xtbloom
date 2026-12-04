@@ -146,8 +146,9 @@ enum xtbloom_compute_flag_value {
    * batch_result.strain_derivatives. The nine row-major entries form the
    * symmetric derivative with respect to infinitesimal affine strain of the
    * direct-cell rows, in Hartree; each off-diagonal shear value is published
-   * in both transposed positions. This output is released for CPU GFN2 XYZ
-   * requests; CUDA and molecular requests reject it explicitly. */
+   * in both transposed positions. Released for all-XYZ GFN2 batches on CPU and
+   * CUDA (via the validated host periodic bridge); molecular, mixed-periodicity,
+   * and GFN1 requests reject it explicitly. */
   XTBLOOM_COMPUTE_STRAIN_DERIVATIVES = 1 << 5,
   /* Bits 16-31 are reserved for future outputs and must be zero on input. */
 };
@@ -493,10 +494,10 @@ typedef struct xtbloom_batch {
    *
    * Native PBC changes each model's complete topology and is distinct from the
    * caller-supplied b + A*q charge-response operator above. A V4 batch whose
-   * masks are all NONE remains a molecular request. GFN2 CPU accepts complete
-   * XYZ energy/force/charge requests and the additive strain-derivative result
-   * suffix. GFN1 and CUDA native XYZ execution remain explicitly refused until
-   * their periodic physics is connected. */
+   * masks are all NONE remains a molecular request. CPU and CUDA GFN2 accept
+   * complete XYZ energy/force/charge/dipole requests and the additive
+   * all-XYZ strain-derivative result suffix. GFN1 native XYZ execution and
+   * partial-axis masks remain explicitly refused with NOT_IMPLEMENTED. */
   xtbloom_const_buffer_t cell_matrices;
   xtbloom_const_buffer_t periodic_axes;
 } xtbloom_batch_t;
@@ -702,10 +703,9 @@ typedef struct xtbloom_batch_result {
   /* ABI v3 optional suffix. strain_derivatives contains batch_size * 9
    * row-major doubles in Hartree. The matrix is symmetric by the public
    * infinitesimal-strain convention, with duplicated off-diagonal entries.
-   * It is valid only when
-   * XTBLOOM_COMPUTE_STRAIN_DERIVATIVES is requested for an all-native XYZ
-   * CPU GFN2 batch. Older result images remain valid and never expose this
-   * member. */
+   * It is valid only when XTBLOOM_COMPUTE_STRAIN_DERIVATIVES is requested for
+   * an all-native XYZ GFN2 batch on CPU or CUDA. Older result images remain
+   * valid and never expose this member. */
   xtbloom_buffer_t strain_derivatives;
 } xtbloom_batch_result_t;
 

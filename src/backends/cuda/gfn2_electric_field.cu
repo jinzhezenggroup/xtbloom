@@ -119,24 +119,24 @@ __global__ void preflight_values_kernel(Gfn2ElectricFieldDeviceBatch batch,
                                         Gfn2ElectricFieldDeviceInput input,
                                         std::uint32_t* system_errors,
                                         const std::uint32_t* plan_error) {
+  /* preflight_offsets_kernel completes earlier on the same stream / Graph
+   * chain, so *plan_error is immutable and uniform across the grid here.
+   * Reading the 3 uniform field components directly avoids CTA barriers that
+   * trigger Compute Sanitizer 2025.2.1 Blackwell Graph-launch false positives. */
+  if (*plan_error != 0u) return;
   const std::int64_t system = static_cast<std::int64_t>(blockIdx.x);
-  if (atomicAdd(const_cast<std::uint32_t*>(plan_error), 0u) != 0u) return;
-  __shared__ double field[3];
-  __shared__ int finite_field;
-  if (threadIdx.x == 0) finite_field = 1;
-  __syncthreads();
-  if (threadIdx.x < 3) {
-    field[threadIdx.x] = input.vectors[system * 3 + threadIdx.x];
-    if (!isfinite(field[threadIdx.x])) {
-      atomicExch(&finite_field, 0);
+  const double fx = input.vectors[system * 3];
+  const double fy = input.vectors[system * 3 + 1];
+  const double fz = input.vectors[system * 3 + 2];
+  /* Preserve one deterministic classification for malformed field vectors:
+   * every thread observes the same uniform vector components and exits before
+   * derived coordinate arithmetic can race kNonfiniteVector. */
+  if (!isfinite(fx) || !isfinite(fy) || !isfinite(fz)) {
+    if (threadIdx.x == 0) {
       record_system_error(system_errors, system, Gfn2ElectricFieldDeviceError::kNonfiniteVector);
     }
+    return;
   }
-  __syncthreads();
-  /* Preserve one deterministic classification for malformed field vectors.
-   * Arithmetic derived from an already-invalid vector must not race the
-   * primary kNonfiniteVector diagnostic. */
-  if (finite_field == 0) return;
   const std::int64_t begin = batch.atom_offsets[system];
   const std::int64_t end = batch.atom_offsets[system + 1];
   for (std::int64_t atom = begin + threadIdx.x; atom < end; atom += blockDim.x) {
@@ -147,7 +147,7 @@ __global__ void preflight_values_kernel(Gfn2ElectricFieldDeviceBatch batch,
       record_system_error(system_errors, system, Gfn2ElectricFieldDeviceError::kNonfinitePosition);
       continue;
     }
-    const double potential = -fma(field[2], z, fma(field[1], y, field[0] * x));
+    const double potential = -fma(fz, z, fma(fy, y, fx * x));
     if (!isfinite(potential)) {
       record_system_error(system_errors, system,
                           Gfn2ElectricFieldDeviceError::kNonfinitePotentialArithmetic);
@@ -161,22 +161,19 @@ __global__ void publish_potentials_kernel(Gfn2ElectricFieldDeviceBatch batch,
                                           const std::uint32_t* system_errors,
                                           const std::uint32_t* plan_error) {
   const std::int64_t system = static_cast<std::int64_t>(blockIdx.x);
-  if (atomicAdd(const_cast<std::uint32_t*>(plan_error), 0u) != 0u ||
-      atomicAdd(const_cast<std::uint32_t*>(system_errors) + system, 0u) != 0u) {
-    return;
-  }
-  __shared__ double field[3];
-  if (threadIdx.x < 3) field[threadIdx.x] = input.vectors[system * 3 + threadIdx.x];
-  __syncthreads();
+  if (*plan_error != 0u || system_errors[system] != 0u) return;
+  const double fx = input.vectors[system * 3];
+  const double fy = input.vectors[system * 3 + 1];
+  const double fz = input.vectors[system * 3 + 2];
   const std::int64_t begin = batch.atom_offsets[system];
   const std::int64_t end = batch.atom_offsets[system + 1];
   for (std::int64_t atom = begin + threadIdx.x; atom < end; atom += blockDim.x) {
     potentials.atomic[atom] =
-        -fma(field[2], input.positions[atom * 3 + 2],
-             fma(field[1], input.positions[atom * 3 + 1], field[0] * input.positions[atom * 3]));
-    potentials.dipole[atom * 3] = -field[0];
-    potentials.dipole[atom * 3 + 1] = -field[1];
-    potentials.dipole[atom * 3 + 2] = -field[2];
+        -fma(fz, input.positions[atom * 3 + 2],
+             fma(fy, input.positions[atom * 3 + 1], fx * input.positions[atom * 3]));
+    potentials.dipole[atom * 3] = -fx;
+    potentials.dipole[atom * 3 + 1] = -fy;
+    potentials.dipole[atom * 3 + 2] = -fz;
   }
 }
 

@@ -80,10 +80,11 @@ device, and mixed descriptors, including independently placed interaction
 descriptor and payload buffers.
 
 The ABI-v4 native-cell descriptors validate molecular `NONE` and fully
-periodic `XYZ` inputs. CPU GFN2 and CUDA GFN2 (through a validated CPU host
-bridge) execute the released periodic path; CUDA-native Ewald/multipole
-kernels remain outstanding, and GFN1 periodic requests still return
-`NOT_IMPLEMENTED` transactionally. GFN1 field/dipole properties, ROCm, native
+periodic `XYZ` inputs. CPU and CUDA GFN2 execute the periodic path. CUDA uses
+native periodic kernels for synchronous requests without strain derivatives
+and a validated CPU host bridge for asynchronous requests or strain
+derivatives. GFN1 periodic requests still return `NOT_IMPLEMENTED`
+transactionally. GFN1 field/dipole properties, ROCm, native
 drivers for geometry optimization and molecular dynamics, solvation,
 native/analytic Hessians, and periodic GFN1 execution are not implemented.
 C-ABI geometry-optimization and molecular-dynamics drivers, solvation, and

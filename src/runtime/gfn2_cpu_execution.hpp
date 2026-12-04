@@ -14,6 +14,7 @@
 
 namespace xtbloom::detail {
 
+class CpuWorkerPool;
 struct Gfn2CpuPeriodicSnapshot;
 struct Gfn2CpuSccSnapshot;
 enum class CpuPrecisionPolicy : std::uint8_t;
@@ -38,6 +39,8 @@ class Gfn2CpuExecutionCache {
    */
   explicit Gfn2CpuExecutionCache(std::int32_t cpu_threads, CpuIsa cpu_isa = CpuIsa::kBaseline);
   Gfn2CpuExecutionCache(std::int32_t cpu_threads, CpuIsa cpu_isa,
+                        CpuPrecisionPolicy precision_policy);
+  Gfn2CpuExecutionCache(std::shared_ptr<CpuWorkerPool> worker_pool, CpuIsa cpu_isa,
                         CpuPrecisionPolicy precision_policy);
   ~Gfn2CpuExecutionCache();
 
@@ -64,6 +67,8 @@ class Gfn2CpuExecutionCache {
                                                       bool& reused, std::string& error);
   friend std::size_t persistent_workspace_bytes_restricted_gfn2_cpu(
       Gfn2CpuExecutionCache& cache) noexcept;
+  friend void invalidate_warm_restricted_gfn2_cpu(Gfn2CpuExecutionCache& cache) noexcept;
+  friend bool has_warm_checkpoint_restricted_gfn2_cpu(Gfn2CpuExecutionCache& cache) noexcept;
   friend xtbloom_status_t snapshot_restricted_gfn2_periodic_state(Gfn2CpuExecutionCache& cache,
                                                                   Gfn2CpuPeriodicSnapshot& snapshot,
                                                                   std::string& error);
@@ -155,6 +160,8 @@ xtbloom_status_t prepare_restricted_gfn2_cpu(Gfn2CpuExecutionCache& cache,
  * cache's prepared systems.
  */
 std::size_t persistent_workspace_bytes_restricted_gfn2_cpu(Gfn2CpuExecutionCache& cache) noexcept;
+void invalidate_warm_restricted_gfn2_cpu(Gfn2CpuExecutionCache& cache) noexcept;
+bool has_warm_checkpoint_restricted_gfn2_cpu(Gfn2CpuExecutionCache& cache) noexcept;
 
 #if defined(XTBLOOM_CPU_WORKER_TEARDOWN_TESTING)
 /* Test-only observability for the standalone public-runtime teardown binary.

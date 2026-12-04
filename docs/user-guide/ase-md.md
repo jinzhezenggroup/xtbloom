@@ -44,6 +44,7 @@ successive geometries, which is useful for MD-like trajectories.
 
 This does **not** add a native xTBloom MD API or integrator. xTBloom does not own
 an MD timestep, thermostat, barostat, constraints engine, or trajectory format.
-Periodic ASE systems are still rejected because native periodic GFN1/GFN2-xTB
-execution is not implemented. For periodic MD, use a potential/backend that
-supports the required periodic physics rather than disabling that validation.
+Three-dimensional periodic ASE systems (`pbc=[True, True, True]` with a
+nonsingular right-handed cell) are supported for `GFN2-xTB` (including stress
+tensors derived from `dE/d(strain)`), while `GFN1-xTB` periodic systems and
+1D/2D partial periodicity remain rejected with `NOT_IMPLEMENTED`.
