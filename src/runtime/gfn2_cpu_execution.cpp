@@ -1617,7 +1617,8 @@ xtbloom_status_t SystemExecution::run_scc(const CpuLinearAlgebraBackend& backend
           std::copy_n(driver_workspace.hamiltonian, h_elements,
                       first_step_observation->first_hamiltonian.data());
         }
-        if (driver_state.system_statuses[0] == XTBLOOM_STATUS_SUCCESS &&
+        if (driver_workspace.active_systems[0] == 4u &&
+            mixer_state.system_statuses[0] == XTBLOOM_STATUS_SUCCESS &&
             mixer_state.iterations[0] >= 1u) {
           first_step_observation->first_residual_rms = mixer_state.residual_rms[0];
           first_step_observation->first_residual_max = mixer_state.residual_maximum[0];
@@ -2176,8 +2177,9 @@ struct Gfn2CpuExecutionCache::Impl {
                                               return same_prepared_layout(next, current);
                                             });
     if (reusable_layout) {
-      /* Only field presence/value changed. Update the preallocated numerical
-       * storage in place and keep the exact key for subsequent WARM checks. */
+      /* Only field presence/value changed. Invalidate any prior WARM checkpoint
+       * before updating numerical storage and keys in place. */
+      systems_ready_for_warm = false;
       for (std::size_t index = 0u; index < requested.size(); ++index) {
         systems[index]->set_field(requested[index].field_attached, requested[index].field);
         keys[index].field_attached = requested[index].field_attached;
@@ -2187,6 +2189,7 @@ struct Gfn2CpuExecutionCache::Impl {
     }
     std::vector<std::unique_ptr<SystemExecution>> candidate;
     candidate.reserve(requested.size());
+    std::vector<SystemKey> next_keys = requested;
     /* Intra-system phase parallelism is valid only when a single system runs
      * in this batch: the outer parallel_for then short-circuits to the calling
      * thread and the pool is idle, so dispatching per-iteration chunks to it is
@@ -2211,8 +2214,9 @@ struct Gfn2CpuExecutionCache::Impl {
       system->set_external_energy_callback(external_energy_callback, external_energy_opaque);
       candidate.push_back(std::move(system));
     }
+    systems_ready_for_warm = false;
     systems = std::move(candidate);
-    keys = requested;
+    keys = std::move(next_keys);
     return XTBLOOM_STATUS_SUCCESS;
   }
 
@@ -3024,7 +3028,7 @@ bool append_byte_range(const void* data, std::size_t size_bytes, bool writable,
 }
 
 xtbloom_status_t validate_host_scc_buffer_common(const void* data, std::size_t size_bytes,
-                                                 xtbloom_memory_space_t memory_space,
+                                                 const xtbloom_memory_space_t& memory_space,
                                                  std::uint32_t reserved, const char* name,
                                                  std::string& error) {
   if (reserved != 0u) {
@@ -3046,15 +3050,27 @@ xtbloom_status_t validate_host_scc_buffer_common(const void* data, std::size_t s
   if (data == nullptr && size_bytes == 0u) {
     return XTBLOOM_STATUS_SUCCESS;
   }
-  if (memory_space == XTBLOOM_MEMORY_ROCM_DEVICE) {
+  if (raw_space == static_cast<std::uint32_t>(XTBLOOM_MEMORY_ROCM_DEVICE)) {
     error = std::string(name) + " uses reserved ROCm device memory";
     return XTBLOOM_STATUS_NOT_SUPPORTED;
   }
-  if (memory_space != XTBLOOM_MEMORY_HOST) {
+  if (raw_space != static_cast<std::uint32_t>(XTBLOOM_MEMORY_HOST)) {
     error = std::string(name) + " must reside in XTBLOOM_MEMORY_HOST for CPU GFN2 SCC transactions";
     return XTBLOOM_STATUS_INVALID_ARGUMENT;
   }
   return XTBLOOM_STATUS_SUCCESS;
+}
+
+xtbloom_status_t validate_host_scc_buffer_header(const xtbloom_const_buffer_t& buf,
+                                                 const char* name, std::string& error) {
+  return validate_host_scc_buffer_common(buf.data, buf.size_bytes, buf.memory_space, buf.reserved,
+                                         name, error);
+}
+
+xtbloom_status_t validate_host_scc_buffer_header(const xtbloom_buffer_t& buf, const char* name,
+                                                 std::string& error) {
+  return validate_host_scc_buffer_common(buf.data, buf.size_bytes, buf.memory_space, buf.reserved,
+                                         name, error);
 }
 
 xtbloom_status_t validate_sized_host_buffer(const xtbloom_const_buffer_t& buf, bool required,
@@ -3147,20 +3163,6 @@ xtbloom_status_t build_canonical_scc_state_metadata(const HostRequest& request,
   fnv1a_pod(hash, schema_v1);
   fnv1a_pod(hash, model_gfn2);
 
-  if (request.batch_size == 0) {
-    out.shell_offsets = {0};
-    out.orbital_offsets = {0};
-    out.qsh_offsets = {0};
-    out.qat_offsets = {0};
-    out.dipole_offsets = {0};
-    out.quadrupole_offsets = {0};
-    out.hamiltonian_offsets = {0};
-    fnv1a_pod(hash, out.info.batch_size);
-    fnv1a_pod(hash, out.info.total_atoms);
-    out.info.representation_hash = hash;
-    return XTBLOOM_STATUS_SUCCESS;
-  }
-
   BasisPlan basis;
   xtbloom_status_t status =
       make_basis_plan(request.batch_size, request.total_atoms, request.atom_offsets.data(),
@@ -3220,8 +3222,16 @@ xtbloom_status_t build_canonical_scc_state_metadata(const HostRequest& request,
 }
 
 bool append_batch_and_result_ranges(const xtbloom_batch_t& batch,
+                                    const xtbloom_compute_options_t& options,
                                     const xtbloom_batch_result_t* result,
                                     std::vector<ByteRange>& ranges, std::string& error) {
+  if (!append_byte_range(&batch, std::min<std::size_t>(batch.struct_size, sizeof(xtbloom_batch_t)),
+                         false, ranges, error) ||
+      !append_byte_range(
+          &options, std::min<std::size_t>(options.struct_size, sizeof(xtbloom_compute_options_t)),
+          false, ranges, error)) {
+    return false;
+  }
   const xtbloom_const_buffer_t inputs[] = {
       batch.atom_offsets,
       batch.atomic_numbers,
@@ -3252,18 +3262,53 @@ bool append_batch_and_result_ranges(const xtbloom_batch_t& batch,
       return false;
     }
   }
-  if (result != nullptr) {
-    const xtbloom_buffer_t v1_outputs[] = {
-        result->energies,          result->forces,
-        result->atomic_charges,    result->point_charge_forces,
-        result->scc_iterations,    result->scc_converged,
-        result->per_system_status,
-    };
-    for (const auto& buf : v1_outputs) {
-      if (!append_byte_range(buf.data, buf.size_bytes, true, ranges, error)) return false;
+  if (batch.struct_size >= XTBLOOM_BATCH_V4_SIZE) {
+    if (!append_byte_range(batch.cell_matrices.data, batch.cell_matrices.size_bytes, false, ranges,
+                           error) ||
+        !append_byte_range(batch.periodic_axes.data, batch.periodic_axes.size_bytes, false, ranges,
+                           error)) {
+      return false;
     }
-    if (result->struct_size >= XTBLOOM_BATCH_RESULT_V2_SIZE &&
-        !append_byte_range(result->dipole_moments.data, result->dipole_moments.size_bytes, true,
+  }
+  if (result != nullptr) {
+    if (!append_byte_range(
+            result, std::min<std::size_t>(result->struct_size, sizeof(xtbloom_batch_result_t)),
+            true, ranges, error)) {
+      return false;
+    }
+    const std::size_t nsys = static_cast<std::size_t>(batch.batch_size);
+    const std::size_t natoms = static_cast<std::size_t>(batch.total_atoms);
+    const std::size_t npoints = static_cast<std::size_t>(batch.total_point_charges);
+    if ((options.flags & XTBLOOM_COMPUTE_ENERGY) != 0u &&
+        !append_byte_range(result->energies.data, nsys * sizeof(double), true, ranges, error)) {
+      return false;
+    }
+    if ((options.flags & XTBLOOM_COMPUTE_FORCES) != 0u &&
+        !append_byte_range(result->forces.data, natoms * 3u * sizeof(double), true, ranges,
+                           error)) {
+      return false;
+    }
+    if ((options.flags & XTBLOOM_COMPUTE_ATOMIC_CHARGES) != 0u &&
+        !append_byte_range(result->atomic_charges.data, natoms * sizeof(double), true, ranges,
+                           error)) {
+      return false;
+    }
+    if ((options.flags & XTBLOOM_COMPUTE_POINT_CHARGE_FORCES) != 0u && npoints > 0u &&
+        !append_byte_range(result->point_charge_forces.data, npoints * 3u * sizeof(double), true,
+                           ranges, error)) {
+      return false;
+    }
+    if ((options.flags & XTBLOOM_COMPUTE_DIPOLE_MOMENTS) != 0u &&
+        result->struct_size >= XTBLOOM_BATCH_RESULT_V2_SIZE &&
+        !append_byte_range(result->dipole_moments.data, nsys * 3u * sizeof(double), true, ranges,
+                           error)) {
+      return false;
+    }
+    if (!append_byte_range(result->scc_iterations.data, nsys * sizeof(std::int32_t), true, ranges,
+                           error) ||
+        !append_byte_range(result->scc_converged.data, nsys * sizeof(std::uint8_t), true, ranges,
+                           error) ||
+        !append_byte_range(result->per_system_status.data, nsys * sizeof(xtbloom_status_t), true,
                            ranges, error)) {
       return false;
     }
@@ -3298,10 +3343,16 @@ xtbloom_status_t query_gfn2_cpu_scc_state_info(
     const xtbloom_batch_t& batch, const xtbloom_compute_options_t& options,
     xtbloom_gfn2_scc_state_info_t& info, xtbloom_buffer_t shell_offsets,
     xtbloom_buffer_t orbital_offsets, xtbloom_buffer_t valence_electrons, std::string& error) {
-  (void)options;
+  xtbloom_status_t status = validate_host_scc_buffer_header(shell_offsets, "shell_offsets", error);
+  if (status != XTBLOOM_STATUS_SUCCESS) return status;
+  status = validate_host_scc_buffer_header(orbital_offsets, "orbital_offsets", error);
+  if (status != XTBLOOM_STATUS_SUCCESS) return status;
+  status = validate_host_scc_buffer_header(valence_electrons, "valence_electrons", error);
+  if (status != XTBLOOM_STATUS_SUCCESS) return status;
+
   HostRequest request;
   stage_request(batch, request);
-  xtbloom_status_t status = validate_host_numerics(request, error);
+  status = validate_host_numerics(request, error);
   if (status != XTBLOOM_STATUS_SUCCESS) {
     return status;
   }
@@ -3325,8 +3376,8 @@ xtbloom_status_t query_gfn2_cpu_scc_state_info(
 
   std::vector<ByteRange> batch_ranges;
   std::vector<ByteRange> query_ranges;
-  if (!append_batch_and_result_ranges(batch, nullptr, batch_ranges, error) ||
-      !append_byte_range(&info, info.struct_size, true, query_ranges, error) ||
+  if (!append_batch_and_result_ranges(batch, options, nullptr, batch_ranges, error) ||
+      !append_byte_range(&info, sizeof(xtbloom_gfn2_scc_state_info_t), true, query_ranges, error) ||
       !append_byte_range(shell_offsets.data, shell_offsets.size_bytes, true, query_ranges, error) ||
       !append_byte_range(orbital_offsets.data, orbital_offsets.size_bytes, true, query_ranges,
                          error) ||
@@ -3360,15 +3411,106 @@ xtbloom_status_t execute_gfn2_cpu_scc_transaction(
   try {
     std::lock_guard<std::mutex> lock(cache.impl_->mutex);
     Gfn2CpuExecutionCache::Impl& implementation = *cache.impl_;
-    if (implementation.precision_policy != CpuPrecisionPolicy::kFloat64) {
-      error = "GFN2 SCC initial-state transactions require the FP64 CPU precision policy";
-      return XTBLOOM_STATUS_NOT_SUPPORTED;
+    const bool warm_requested = options.struct_size >= XTBLOOM_COMPUTE_OPTIONS_V2_SIZE &&
+                                options.scc_start_mode == XTBLOOM_SCC_START_WARM;
+    xtbloom_status_t status = XTBLOOM_STATUS_SUCCESS;
+
+    if (initial_state != nullptr) {
+      if (warm_requested) {
+        error =
+            "caller-owned GFN2 SCC initial_state requires XTBLOOM_SCC_START_FRESH and cannot be "
+            "combined with XTBLOOM_SCC_START_WARM";
+        return XTBLOOM_STATUS_INVALID_ARGUMENT;
+      }
+      if (initial_state->flags != 0u || initial_state->reserved != 0u) {
+        error = "initial_state flags and reserved fields must be zero";
+        return XTBLOOM_STATUS_INVALID_ARGUMENT;
+      }
+      if (initial_state->schema_version != XTBLOOM_GFN2_SCC_STATE_SCHEMA_REDUCED_V1 ||
+          initial_state->model != XTBLOOM_MODEL_GFN2_XTB) {
+        error = "initial_state schema_version or model is unsupported";
+        return XTBLOOM_STATUS_INVALID_ARGUMENT;
+      }
+      status = validate_host_scc_buffer_header(initial_state->shell_offsets,
+                                               "initial_state.shell_offsets", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+      status = validate_host_scc_buffer_header(initial_state->orbital_offsets,
+                                               "initial_state.orbital_offsets", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+      status = validate_host_scc_buffer_header(initial_state->valence_electrons,
+                                               "initial_state.valence_electrons", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+      status = validate_host_scc_buffer_header(initial_state->shell_charges,
+                                               "initial_state.shell_charges", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+      status = validate_host_scc_buffer_header(initial_state->atomic_dipoles,
+                                               "initial_state.atomic_dipoles", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+      status = validate_host_scc_buffer_header(initial_state->atomic_quadrupoles,
+                                               "initial_state.atomic_quadrupoles", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+    }
+    if (exported_state != nullptr) {
+      if (exported_state->reserved != 0u) {
+        error = "exported_state.reserved must be zero";
+        return XTBLOOM_STATUS_INVALID_ARGUMENT;
+      }
+      status = validate_host_scc_buffer_header(exported_state->shell_offsets,
+                                               "exported_state.shell_offsets", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+      status = validate_host_scc_buffer_header(exported_state->orbital_offsets,
+                                               "exported_state.orbital_offsets", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+      status = validate_host_scc_buffer_header(exported_state->valence_electrons,
+                                               "exported_state.valence_electrons", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+      status = validate_host_scc_buffer_header(exported_state->shell_charges,
+                                               "exported_state.shell_charges", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+      status = validate_host_scc_buffer_header(exported_state->atomic_dipoles,
+                                               "exported_state.atomic_dipoles", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+      status = validate_host_scc_buffer_header(exported_state->atomic_quadrupoles,
+                                               "exported_state.atomic_quadrupoles", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+    }
+    if (observation != nullptr) {
+      if (observation->flags != 0u || observation->reserved != 0u) {
+        error = "observation flags and reserved fields must be zero";
+        return XTBLOOM_STATUS_INVALID_ARGUMENT;
+      }
+      status = validate_host_scc_buffer_header(observation->consumed_shell_charges,
+                                               "observation.consumed_shell_charges", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+      status = validate_host_scc_buffer_header(observation->consumed_atomic_charges,
+                                               "observation.consumed_atomic_charges", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+      status = validate_host_scc_buffer_header(observation->consumed_atomic_dipoles,
+                                               "observation.consumed_atomic_dipoles", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+      status = validate_host_scc_buffer_header(observation->consumed_atomic_quadrupoles,
+                                               "observation.consumed_atomic_quadrupoles", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+      status = validate_host_scc_buffer_header(observation->first_hamiltonian,
+                                               "observation.first_hamiltonian", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+      status = validate_host_scc_buffer_header(observation->first_residual_rms,
+                                               "observation.first_residual_rms", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+      status = validate_host_scc_buffer_header(observation->first_residual_max,
+                                               "observation.first_residual_max", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
     }
 
     stage_request(batch, implementation.request);
-    xtbloom_status_t status = validate_host_numerics(implementation.request, error);
+    status = validate_host_numerics(implementation.request, error);
     if (status != XTBLOOM_STATUS_SUCCESS) {
       return status;
+    }
+
+    if (implementation.precision_policy != CpuPrecisionPolicy::kFloat64) {
+      error = "GFN2 SCC initial-state transactions require the FP64 CPU precision policy";
+      return XTBLOOM_STATUS_NOT_SUPPORTED;
     }
 
     CanonicalSccStateMetadata canonical;
@@ -3394,33 +3536,16 @@ xtbloom_status_t execute_gfn2_cpu_scc_transaction(
 
     std::vector<ByteRange> base_ranges;
     std::vector<ByteRange> tx_ranges;
-    if (!append_batch_and_result_ranges(batch, &result, base_ranges, error)) {
+    if (!append_batch_and_result_ranges(batch, options, &result, base_ranges, error)) {
       return XTBLOOM_STATUS_INVALID_ARGUMENT;
     }
 
-    const bool warm_requested = options.struct_size >= XTBLOOM_COMPUTE_OPTIONS_V2_SIZE &&
-                                options.scc_start_mode == XTBLOOM_SCC_START_WARM;
     std::vector<double> staged_qsh;
     std::vector<double> staged_dipole;
     std::vector<double> staged_quadrupole;
     std::vector<SystemInitialSccStateSlice> initial_slices;
 
     if (initial_state != nullptr) {
-      if (warm_requested) {
-        error =
-            "caller-owned GFN2 SCC initial_state requires XTBLOOM_SCC_START_FRESH and cannot be "
-            "combined with XTBLOOM_SCC_START_WARM";
-        return XTBLOOM_STATUS_INVALID_ARGUMENT;
-      }
-      if (initial_state->flags != 0u || initial_state->reserved != 0u) {
-        error = "initial_state flags and reserved fields must be zero";
-        return XTBLOOM_STATUS_INVALID_ARGUMENT;
-      }
-      if (initial_state->schema_version != XTBLOOM_GFN2_SCC_STATE_SCHEMA_REDUCED_V1 ||
-          initial_state->model != XTBLOOM_MODEL_GFN2_XTB) {
-        error = "initial_state schema_version or model is unsupported";
-        return XTBLOOM_STATUS_INVALID_ARGUMENT;
-      }
       if (initial_state->batch_size != canonical.info.batch_size ||
           initial_state->total_atoms != canonical.info.total_atoms ||
           initial_state->total_shells != canonical.info.total_shells ||
@@ -3442,20 +3567,19 @@ xtbloom_status_t execute_gfn2_cpu_scc_transaction(
       status = validate_sized_host_buffer(initial_state->valence_electrons, false, batch_f64_bytes,
                                           "initial_state.valence_electrons", error);
       if (status != XTBLOOM_STATUS_SUCCESS) return status;
-      status =
-          validate_sized_host_buffer(initial_state->shell_charges, canonical.info.batch_size > 0,
-                                     qsh_bytes, "initial_state.shell_charges", error);
+      status = validate_sized_host_buffer(initial_state->shell_charges, true, qsh_bytes,
+                                          "initial_state.shell_charges", error);
       if (status != XTBLOOM_STATUS_SUCCESS) return status;
-      status =
-          validate_sized_host_buffer(initial_state->atomic_dipoles, canonical.info.batch_size > 0,
-                                     dipole_bytes, "initial_state.atomic_dipoles", error);
+      status = validate_sized_host_buffer(initial_state->atomic_dipoles, true, dipole_bytes,
+                                          "initial_state.atomic_dipoles", error);
       if (status != XTBLOOM_STATUS_SUCCESS) return status;
-      status = validate_sized_host_buffer(initial_state->atomic_quadrupoles,
-                                          canonical.info.batch_size > 0, quadrupole_bytes,
+      status = validate_sized_host_buffer(initial_state->atomic_quadrupoles, true, quadrupole_bytes,
                                           "initial_state.atomic_quadrupoles", error);
       if (status != XTBLOOM_STATUS_SUCCESS) return status;
 
-      if (!append_byte_range(initial_state->shell_offsets.data,
+      if (!append_byte_range(initial_state, sizeof(xtbloom_gfn2_scc_state_view_t), false, tx_ranges,
+                             error) ||
+          !append_byte_range(initial_state->shell_offsets.data,
                              initial_state->shell_offsets.size_bytes, false, tx_ranges, error) ||
           !append_byte_range(initial_state->orbital_offsets.data,
                              initial_state->orbital_offsets.size_bytes, false, tx_ranges, error) ||
@@ -3503,71 +3627,64 @@ xtbloom_status_t execute_gfn2_cpu_scc_transaction(
         }
       }
 
-      if (canonical.info.batch_size > 0) {
-        copy_from_c_buffer(initial_state->shell_charges,
-                           static_cast<std::size_t>(canonical.info.total_spin_shells), staged_qsh);
-        copy_from_c_buffer(initial_state->atomic_dipoles,
-                           static_cast<std::size_t>(canonical.info.total_spin_atoms) * 3u,
-                           staged_dipole);
-        copy_from_c_buffer(initial_state->atomic_quadrupoles,
-                           static_cast<std::size_t>(canonical.info.total_spin_atoms) * 6u,
-                           staged_quadrupole);
-        for (double v : staged_qsh) {
-          if (!std::isfinite(v)) {
-            error = "initial_state.shell_charges contains NaN or infinity";
-            return XTBLOOM_STATUS_INVALID_ARGUMENT;
-          }
+      copy_from_c_buffer(initial_state->shell_charges,
+                         static_cast<std::size_t>(canonical.info.total_spin_shells), staged_qsh);
+      copy_from_c_buffer(initial_state->atomic_dipoles,
+                         static_cast<std::size_t>(canonical.info.total_spin_atoms) * 3u,
+                         staged_dipole);
+      copy_from_c_buffer(initial_state->atomic_quadrupoles,
+                         static_cast<std::size_t>(canonical.info.total_spin_atoms) * 6u,
+                         staged_quadrupole);
+      for (double v : staged_qsh) {
+        if (!std::isfinite(v)) {
+          error = "initial_state.shell_charges contains NaN or infinity";
+          return XTBLOOM_STATUS_INVALID_ARGUMENT;
         }
-        for (double v : staged_dipole) {
-          if (!std::isfinite(v)) {
-            error = "initial_state.atomic_dipoles contains NaN or infinity";
-            return XTBLOOM_STATUS_INVALID_ARGUMENT;
-          }
+      }
+      for (double v : staged_dipole) {
+        if (!std::isfinite(v)) {
+          error = "initial_state.atomic_dipoles contains NaN or infinity";
+          return XTBLOOM_STATUS_INVALID_ARGUMENT;
         }
-        for (double v : staged_quadrupole) {
-          if (!std::isfinite(v)) {
-            error = "initial_state.atomic_quadrupoles contains NaN or infinity";
-            return XTBLOOM_STATUS_INVALID_ARGUMENT;
-          }
+      }
+      for (double v : staged_quadrupole) {
+        if (!std::isfinite(v)) {
+          error = "initial_state.atomic_quadrupoles contains NaN or infinity";
+          return XTBLOOM_STATUS_INVALID_ARGUMENT;
         }
-        for (std::size_t sys = 0u; sys < static_cast<std::size_t>(canonical.info.batch_size);
-             ++sys) {
-          const std::int64_t atom_begin = implementation.request.atom_offsets[sys];
-          const std::int64_t atoms = implementation.request.atom_offsets[sys + 1u] - atom_begin;
-          const std::int64_t shell_begin = canonical.shell_offsets[sys];
-          const std::int64_t shells = canonical.shell_offsets[sys + 1u] - shell_begin;
-          const std::int64_t qsh_base = canonical.qsh_offsets[sys];
-          const std::int32_t channels = canonical.spin_channels[sys];
-          std::vector<double> atom_sums(static_cast<std::size_t>(channels * atoms), 0.0);
-          for (std::int32_t ch = 0; ch < channels; ++ch) {
-            for (std::int64_t ls = 0; ls < shells; ++ls) {
-              const std::int64_t la =
-                  canonical.shell_to_atom[static_cast<std::size_t>(shell_begin + ls)] - atom_begin;
-              double& target = atom_sums[static_cast<std::size_t>(ch * atoms + la)];
-              target += staged_qsh[static_cast<std::size_t>(qsh_base + ch * shells + ls)];
-              if (!std::isfinite(target)) {
-                error = "initial_state shell-charge sum per atom overflowed floating-point range";
-                return XTBLOOM_STATUS_INVALID_ARGUMENT;
-              }
+      }
+      for (std::size_t sys = 0u; sys < static_cast<std::size_t>(canonical.info.batch_size); ++sys) {
+        const std::int64_t atom_begin = implementation.request.atom_offsets[sys];
+        const std::int64_t atoms = implementation.request.atom_offsets[sys + 1u] - atom_begin;
+        const std::int64_t shell_begin = canonical.shell_offsets[sys];
+        const std::int64_t shells = canonical.shell_offsets[sys + 1u] - shell_begin;
+        const std::int64_t qsh_base = canonical.qsh_offsets[sys];
+        const std::int32_t channels = canonical.spin_channels[sys];
+        std::vector<double> atom_sums(static_cast<std::size_t>(channels * atoms), 0.0);
+        for (std::int32_t ch = 0; ch < channels; ++ch) {
+          for (std::int64_t ls = 0; ls < shells; ++ls) {
+            const std::int64_t la =
+                canonical.shell_to_atom[static_cast<std::size_t>(shell_begin + ls)] - atom_begin;
+            double& target = atom_sums[static_cast<std::size_t>(ch * atoms + la)];
+            target += staged_qsh[static_cast<std::size_t>(qsh_base + ch * shells + ls)];
+            if (!std::isfinite(target)) {
+              error = "initial_state shell-charge sum per atom overflowed floating-point range";
+              return XTBLOOM_STATUS_INVALID_ARGUMENT;
             }
           }
         }
+      }
 
-        initial_slices.resize(static_cast<std::size_t>(canonical.info.batch_size));
-        for (std::size_t sys = 0u; sys < initial_slices.size(); ++sys) {
-          initial_slices[sys].qsh = staged_qsh.data() + canonical.qsh_offsets[sys];
-          initial_slices[sys].dipole = staged_dipole.data() + canonical.dipole_offsets[sys];
-          initial_slices[sys].quadrupole =
-              staged_quadrupole.data() + canonical.quadrupole_offsets[sys];
-        }
+      initial_slices.resize(static_cast<std::size_t>(canonical.info.batch_size));
+      for (std::size_t sys = 0u; sys < initial_slices.size(); ++sys) {
+        initial_slices[sys].qsh = staged_qsh.data() + canonical.qsh_offsets[sys];
+        initial_slices[sys].dipole = staged_dipole.data() + canonical.dipole_offsets[sys];
+        initial_slices[sys].quadrupole =
+            staged_quadrupole.data() + canonical.quadrupole_offsets[sys];
       }
     }
 
     if (exported_state != nullptr) {
-      if (exported_state->reserved != 0u) {
-        error = "exported_state.reserved must be zero";
-        return XTBLOOM_STATUS_INVALID_ARGUMENT;
-      }
       status = validate_sized_host_buffer(exported_state->shell_offsets, false, offset_bytes,
                                           "exported_state.shell_offsets", error);
       if (status != XTBLOOM_STATUS_SUCCESS) return status;
@@ -3577,20 +3694,19 @@ xtbloom_status_t execute_gfn2_cpu_scc_transaction(
       status = validate_sized_host_buffer(exported_state->valence_electrons, false, batch_f64_bytes,
                                           "exported_state.valence_electrons", error);
       if (status != XTBLOOM_STATUS_SUCCESS) return status;
-      status =
-          validate_sized_host_buffer(exported_state->shell_charges, canonical.info.batch_size > 0,
-                                     qsh_bytes, "exported_state.shell_charges", error);
+      status = validate_sized_host_buffer(exported_state->shell_charges, true, qsh_bytes,
+                                          "exported_state.shell_charges", error);
+      if (status != XTBLOOM_STATUS_SUCCESS) return status;
+      status = validate_sized_host_buffer(exported_state->atomic_dipoles, true, dipole_bytes,
+                                          "exported_state.atomic_dipoles", error);
       if (status != XTBLOOM_STATUS_SUCCESS) return status;
       status =
-          validate_sized_host_buffer(exported_state->atomic_dipoles, canonical.info.batch_size > 0,
-                                     dipole_bytes, "exported_state.atomic_dipoles", error);
-      if (status != XTBLOOM_STATUS_SUCCESS) return status;
-      status = validate_sized_host_buffer(exported_state->atomic_quadrupoles,
-                                          canonical.info.batch_size > 0, quadrupole_bytes,
-                                          "exported_state.atomic_quadrupoles", error);
+          validate_sized_host_buffer(exported_state->atomic_quadrupoles, true, quadrupole_bytes,
+                                     "exported_state.atomic_quadrupoles", error);
       if (status != XTBLOOM_STATUS_SUCCESS) return status;
 
-      if (!append_byte_range(exported_state, exported_state->struct_size, true, tx_ranges, error) ||
+      if (!append_byte_range(exported_state, sizeof(xtbloom_gfn2_scc_state_export_t), true,
+                             tx_ranges, error) ||
           !append_byte_range(exported_state->shell_offsets.data,
                              exported_state->shell_offsets.size_bytes, true, tx_ranges, error) ||
           !append_byte_range(exported_state->orbital_offsets.data,
@@ -3610,10 +3726,6 @@ xtbloom_status_t execute_gfn2_cpu_scc_transaction(
     }
 
     if (observation != nullptr) {
-      if (observation->flags != 0u || observation->reserved != 0u) {
-        error = "observation flags and reserved fields must be zero";
-        return XTBLOOM_STATUS_INVALID_ARGUMENT;
-      }
       status = validate_sized_host_buffer(observation->consumed_shell_charges, false, qsh_bytes,
                                           "observation.consumed_shell_charges", error);
       if (status != XTBLOOM_STATUS_SUCCESS) return status;
@@ -3637,7 +3749,9 @@ xtbloom_status_t execute_gfn2_cpu_scc_transaction(
                                           "observation.first_residual_max", error);
       if (status != XTBLOOM_STATUS_SUCCESS) return status;
 
-      if (!append_byte_range(observation->consumed_shell_charges.data,
+      if (!append_byte_range(observation, sizeof(xtbloom_gfn2_scc_observation_t), false, tx_ranges,
+                             error) ||
+          !append_byte_range(observation->consumed_shell_charges.data,
                              observation->consumed_shell_charges.size_bytes, true, tx_ranges,
                              error) ||
           !append_byte_range(observation->consumed_atomic_charges.data,
@@ -3678,15 +3792,55 @@ xtbloom_status_t execute_gfn2_cpu_scc_transaction(
       return status;
     }
 
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<SystemFirstStepObservation> system_observations;
+    std::vector<double> exported_qsh;
+    std::vector<double> exported_dipole;
+    std::vector<double> exported_quadrupole;
+    std::vector<double> obs_qsh;
+    std::vector<double> obs_qat;
+    std::vector<double> obs_dipole;
+    std::vector<double> obs_quadrupole;
+    std::vector<double> obs_hamiltonian;
+    std::vector<double> obs_rms;
+    std::vector<double> obs_max;
+
+    if (exported_state != nullptr) {
+      exported_qsh.assign(static_cast<std::size_t>(canonical.info.total_spin_shells), nan);
+      exported_dipole.assign(static_cast<std::size_t>(canonical.info.total_spin_atoms) * 3u, nan);
+      exported_quadrupole.assign(static_cast<std::size_t>(canonical.info.total_spin_atoms) * 6u,
+                                 nan);
+    }
+    if (observation != nullptr) {
+      system_observations.resize(static_cast<std::size_t>(implementation.request.batch_size));
+      if (buffer_is_active(observation->consumed_shell_charges)) {
+        obs_qsh.assign(static_cast<std::size_t>(canonical.info.total_spin_shells), nan);
+      }
+      if (buffer_is_active(observation->consumed_atomic_charges)) {
+        obs_qat.assign(static_cast<std::size_t>(canonical.info.total_spin_atoms), nan);
+      }
+      if (buffer_is_active(observation->consumed_atomic_dipoles)) {
+        obs_dipole.assign(static_cast<std::size_t>(canonical.info.total_spin_atoms) * 3u, nan);
+      }
+      if (buffer_is_active(observation->consumed_atomic_quadrupoles)) {
+        obs_quadrupole.assign(static_cast<std::size_t>(canonical.info.total_spin_atoms) * 6u, nan);
+      }
+      if (buffer_is_active(observation->first_hamiltonian)) {
+        obs_hamiltonian.assign(static_cast<std::size_t>(canonical.info.total_hamiltonian_elements),
+                               nan);
+      }
+      if (buffer_is_active(observation->first_residual_rms)) {
+        obs_rms.assign(static_cast<std::size_t>(canonical.info.batch_size), nan);
+      }
+      if (buffer_is_active(observation->first_residual_max)) {
+        obs_max.assign(static_cast<std::size_t>(canonical.info.batch_size), nan);
+      }
+    }
+
     implementation.prepare_staging(options.flags);
     status = implementation.ensure_systems(implementation.requested_keys, error);
     if (status != XTBLOOM_STATUS_SUCCESS) {
       return status;
-    }
-
-    std::vector<SystemFirstStepObservation> system_observations;
-    if (observation != nullptr) {
-      system_observations.resize(static_cast<std::size_t>(implementation.request.batch_size));
     }
 
     implementation.systems_ready_for_warm = false;
@@ -3752,15 +3906,7 @@ xtbloom_status_t execute_gfn2_cpu_scc_transaction(
       }
     }
 
-    std::vector<double> exported_qsh;
-    std::vector<double> exported_dipole;
-    std::vector<double> exported_quadrupole;
-    if (exported_state != nullptr && canonical.info.batch_size > 0) {
-      const double nan = std::numeric_limits<double>::quiet_NaN();
-      exported_qsh.assign(static_cast<std::size_t>(canonical.info.total_spin_shells), nan);
-      exported_dipole.assign(static_cast<std::size_t>(canonical.info.total_spin_atoms) * 3u, nan);
-      exported_quadrupole.assign(static_cast<std::size_t>(canonical.info.total_spin_atoms) * 6u,
-                                 nan);
+    if (exported_state != nullptr) {
       for (std::size_t sys = 0u; sys < static_cast<std::size_t>(canonical.info.batch_size); ++sys) {
         if (implementation.converged[sys] == 0u) continue;
         const SystemExecution& system = *implementation.systems[sys];
@@ -3776,37 +3922,7 @@ xtbloom_status_t execute_gfn2_cpu_scc_transaction(
       }
     }
 
-    std::vector<double> obs_qsh;
-    std::vector<double> obs_qat;
-    std::vector<double> obs_dipole;
-    std::vector<double> obs_quadrupole;
-    std::vector<double> obs_hamiltonian;
-    std::vector<double> obs_rms;
-    std::vector<double> obs_max;
-    if (observation != nullptr && canonical.info.batch_size > 0) {
-      const double nan = std::numeric_limits<double>::quiet_NaN();
-      if (buffer_is_active(observation->consumed_shell_charges)) {
-        obs_qsh.assign(static_cast<std::size_t>(canonical.info.total_spin_shells), nan);
-      }
-      if (buffer_is_active(observation->consumed_atomic_charges)) {
-        obs_qat.assign(static_cast<std::size_t>(canonical.info.total_spin_atoms), nan);
-      }
-      if (buffer_is_active(observation->consumed_atomic_dipoles)) {
-        obs_dipole.assign(static_cast<std::size_t>(canonical.info.total_spin_atoms) * 3u, nan);
-      }
-      if (buffer_is_active(observation->consumed_atomic_quadrupoles)) {
-        obs_quadrupole.assign(static_cast<std::size_t>(canonical.info.total_spin_atoms) * 6u, nan);
-      }
-      if (buffer_is_active(observation->first_hamiltonian)) {
-        obs_hamiltonian.assign(static_cast<std::size_t>(canonical.info.total_hamiltonian_elements),
-                               nan);
-      }
-      if (buffer_is_active(observation->first_residual_rms)) {
-        obs_rms.assign(static_cast<std::size_t>(canonical.info.batch_size), nan);
-      }
-      if (buffer_is_active(observation->first_residual_max)) {
-        obs_max.assign(static_cast<std::size_t>(canonical.info.batch_size), nan);
-      }
+    if (observation != nullptr) {
       for (std::size_t sys = 0u; sys < system_observations.size(); ++sys) {
         const SystemFirstStepObservation& so = system_observations[sys];
         if (!obs_qsh.empty()) {
@@ -3876,14 +3992,12 @@ xtbloom_status_t execute_gfn2_cpu_scc_transaction(
       if (buffer_is_active(exported_state->valence_electrons)) {
         publish_to_c_buffer(canonical.valence_electrons, exported_state->valence_electrons);
       }
-      if (canonical.info.batch_size > 0) {
-        publish_to_c_buffer(exported_qsh, exported_state->shell_charges);
-        publish_to_c_buffer(exported_dipole, exported_state->atomic_dipoles);
-        publish_to_c_buffer(exported_quadrupole, exported_state->atomic_quadrupoles);
-      }
+      publish_to_c_buffer(exported_qsh, exported_state->shell_charges);
+      publish_to_c_buffer(exported_dipole, exported_state->atomic_dipoles);
+      publish_to_c_buffer(exported_quadrupole, exported_state->atomic_quadrupoles);
     }
 
-    if (observation != nullptr && canonical.info.batch_size > 0) {
+    if (observation != nullptr) {
       if (buffer_is_active(observation->consumed_shell_charges)) {
         publish_to_c_buffer(obs_qsh, observation->consumed_shell_charges);
       }

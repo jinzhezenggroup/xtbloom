@@ -503,6 +503,32 @@ bool test_import_export_observation_and_replay() {
   for (std::size_t i = 0; i < rep_exp_qsh.size(); ++i) {
     REQUIRE_TRUE(std::abs(rep_exp_qsh[i] - exp_qsh[i]) < 1e-10);
   }
+
+  // 4. Single-step probe (max_scc_iterations == 1): even when SCC cannot satisfy energy_tolerance
+  //    on step 1 (scc_converged == 0, status == SCC_NOT_CONVERGED), observation.first_residual_rms
+  //    and first_residual_max must report the finite iteration-1 Broyden residuals!
+  xtbloom_context_t* ctx_probe1 = nullptr;
+  REQUIRE_TRUE(xtbloom_context_create(&ctx_opts, &ctx_probe1) == XTBLOOM_STATUS_SUCCESS);
+  auto probe1_opts = options;
+  probe1_opts.max_scc_iterations = 1;
+  ResultStorage probe1_res;
+  REQUIRE_TRUE(probe1_res.init(3, 12, 1, flags));
+  std::vector<double> probe1_rms(3, -1.0), probe1_max(3, -1.0);
+  xtbloom_gfn2_scc_observation_t probe1_obs{};
+  REQUIRE_TRUE(xtbloom_gfn2_scc_observation_init(&probe1_obs, sizeof(probe1_obs)) ==
+               XTBLOOM_STATUS_SUCCESS);
+  probe1_obs.first_residual_rms = host_out(probe1_rms.data(), probe1_rms.size() * sizeof(double));
+  probe1_obs.first_residual_max = host_out(probe1_max.data(), probe1_max.size() * sizeof(double));
+  REQUIRE_TRUE(xtbloom_compute_gfn2_scc(ctx_probe1, &batch, &probe1_opts, &replay_view,
+                                        &probe1_res.desc, nullptr,
+                                        &probe1_obs) == XTBLOOM_STATUS_SUCCESS);
+  xtbloom_context_destroy(ctx_probe1);
+  for (std::size_t s = 0; s < 3u; ++s) {
+    REQUIRE_TRUE(probe1_res.statuses[s] == XTBLOOM_STATUS_SCC_NOT_CONVERGED);
+    REQUIRE_TRUE(probe1_res.converged[s] == 0u);
+    REQUIRE_TRUE(std::isfinite(probe1_rms[s]) && probe1_rms[s] < 1e-12);
+    REQUIRE_TRUE(std::isfinite(probe1_max[s]) && probe1_max[s] < 1e-11);
+  }
   return true;
 }
 
@@ -795,6 +821,44 @@ bool test_fail_closed_validation_preserves_canaries_and_warm_checkpoint() {
         host_out(exp_qsh_canary.data(), exp_qsh_canary.size() * sizeof(double));
     REQUIRE_TRUE(
         check_rejected(&batch, &options, &valid_view, &e, &obs, XTBLOOM_STATUS_INVALID_ARGUMENT));
+  }
+  // Descriptor-struct self-overlap and ABI-v4 molecular cell_matrices overlap must be rejected;
+  // unrequested result.forces pointing at an input buffer must NOT be falsely rejected!
+  {
+    xtbloom_gfn2_scc_observation_t obs{};
+    REQUIRE_TRUE(xtbloom_gfn2_scc_observation_init(&obs, sizeof(obs)) == XTBLOOM_STATUS_SUCCESS);
+    auto e = make_valid_export();
+    e.atomic_quadrupoles = host_out(&obs, 96u * sizeof(double));
+    REQUIRE_TRUE(
+        check_rejected(&batch, &options, &valid_view, &e, &obs, XTBLOOM_STATUS_INVALID_ARGUMENT));
+  }
+  {
+    const std::vector<double> zero_cells(27, 0.0);
+    const std::vector<int32_t> none_axes{XTBLOOM_PERIODIC_AXES_NONE, XTBLOOM_PERIODIC_AXES_NONE,
+                                         XTBLOOM_PERIODIC_AXES_NONE};
+    auto v4_mol_batch = batch;
+    v4_mol_batch.cell_matrices = host_in(zero_cells.data(), zero_cells.size() * sizeof(double));
+    v4_mol_batch.periodic_axes = host_in(none_axes.data(), none_axes.size() * sizeof(int32_t));
+    xtbloom_gfn2_scc_observation_t obs{};
+    REQUIRE_TRUE(xtbloom_gfn2_scc_observation_init(&obs, sizeof(obs)) == XTBLOOM_STATUS_SUCCESS);
+    obs.first_residual_rms = host_out(const_cast<double*>(zero_cells.data()), 3u * sizeof(double));
+    REQUIRE_TRUE(check_rejected(&v4_mol_batch, &options, &valid_view, nullptr, &obs,
+                                XTBLOOM_STATUS_INVALID_ARGUMENT));
+  }
+  {
+    auto energy_only_opts = options;
+    energy_only_opts.flags = XTBLOOM_COMPUTE_ENERGY;
+    ResultStorage energy_only_res;
+    REQUIRE_TRUE(energy_only_res.init(3, 12, 1, XTBLOOM_COMPUTE_ENERGY));
+    // Unrequested forces buffer pointing at caller input must be ignored, matching xtbloom_compute.
+    energy_only_res.desc.forces =
+        host_out(const_cast<double*>(fx.positions.data()), fx.positions.size() * sizeof(double));
+    REQUIRE_TRUE(xtbloom_compute_gfn2_scc(ctx, &batch, &energy_only_opts, &valid_view,
+                                          &energy_only_res.desc, nullptr,
+                                          nullptr) == XTBLOOM_STATUS_SUCCESS);
+    // Re-establish the full-flags WARM checkpoint for subsequent checks.
+    REQUIRE_TRUE(xtbloom_compute_gfn2_scc(ctx, &batch, &options, nullptr, &seed_res.desc, nullptr,
+                                          nullptr) == XTBLOOM_STATUS_SUCCESS);
   }
   // 5. WARM + initial_state, GFN1, periodic XYZ, and b + A*q charge response.
   {

@@ -741,6 +741,7 @@ class Context:
         # system of the previous high-level call fully converged, cleared on
         # close (the native checkpoint dies with the context).
         self._warm_ready = False
+        self._context_warm_ready = False
 
     def _create(self) -> ctypes.c_void_p:
         if self._handle is not None:
@@ -819,6 +820,7 @@ class Context:
             self._finalizer = None
             # A new native context created later starts without a checkpoint.
             self._warm_ready = False
+            self._context_warm_ready = False
 
     def _select_cached_plan_slot(
         self, key: tuple[object, ...], *, preserve_existing_for_warm: bool
@@ -1576,10 +1578,12 @@ def _compute_batch(
 
     # Mirror the native whole-batch readiness gate: only a call in which every
     # system fully converged leaves a consumable warm checkpoint on the context.
-    context._warm_ready = bool(
+    all_ok = bool(
         np.all(per_system_status == library.STATUS_SUCCESS)
         and np.all(scc_converged == 1)
     )
+    context._warm_ready = all_ok
+    context._context_warm_ready = False if allow_plan_cache else all_ok
 
     return _ComputedBatch(
         energies=energies,
@@ -1879,6 +1883,24 @@ class Gfn2SccState:
         include_offsets: bool = True,
     ) -> Gfn2SccState:
         """Construct a caller-owned state bound to a queried ``Gfn2SccStateInfo``."""
+        qsh = np.ascontiguousarray(shell_charges, dtype=np.float64)
+        dip = np.ascontiguousarray(atomic_dipoles, dtype=np.float64)
+        quad = np.ascontiguousarray(atomic_quadrupoles, dtype=np.float64)
+        if qsh.ndim != 1 or qsh.shape != (info.total_spin_shells,):
+            raise XTBloomValueError(
+                "shell_charges must have shape "
+                f"({info.total_spin_shells},), got {qsh.shape}"
+            )
+        if dip.ndim != 2 or dip.shape != (info.total_spin_atoms, 3):
+            raise XTBloomValueError(
+                "atomic_dipoles must have shape "
+                f"({info.total_spin_atoms}, 3), got {dip.shape}"
+            )
+        if quad.ndim != 2 or quad.shape != (info.total_spin_atoms, 6):
+            raise XTBloomValueError(
+                "atomic_quadrupoles must have shape "
+                f"({info.total_spin_atoms}, 6), got {quad.shape}"
+            )
         return cls(
             schema_version=info.schema_version,
             model=info.model,
@@ -1889,11 +1911,9 @@ class Gfn2SccState:
             total_spin_shells=info.total_spin_shells,
             total_spin_atoms=info.total_spin_atoms,
             representation_hash=info.representation_hash,
-            shell_charges=np.ascontiguousarray(shell_charges, dtype=np.float64),
-            atomic_dipoles=np.ascontiguousarray(atomic_dipoles, dtype=np.float64),
-            atomic_quadrupoles=np.ascontiguousarray(
-                atomic_quadrupoles, dtype=np.float64
-            ),
+            shell_charges=qsh,
+            atomic_dipoles=dip,
+            atomic_quadrupoles=quad,
             shell_offsets=(
                 np.array(info.shell_offsets, copy=True) if include_offsets else None
             ),
@@ -2233,7 +2253,7 @@ def _execute_gfn2_scc_transaction(
         flags |= library.COMPUTE_DIPOLE_MOMENTS
 
     if (warm_start and initial_state is not None) or (
-        warm_start and context._warm_ready
+        warm_start and context._context_warm_ready
     ):
         scc_start_mode = library.SCC_START_WARM
     else:
@@ -2285,13 +2305,26 @@ def _execute_gfn2_scc_transaction(
         view_struct.representation_hash = int(initial_state.representation_hash)
 
         def bind_view_const(
-            attr_name: str, arr: np.ndarray | None, dtype: npt.DTypeLike
+            attr_name: str,
+            arr: np.ndarray | None,
+            dtype: npt.DTypeLike,
+            expected_shape: tuple[int, ...],
+            *,
+            require_integer: bool = False,
         ) -> None:
             if arr is None:
                 return
-            owner = np.ascontiguousarray(arr, dtype=dtype)
-            if owner.size == 0:
-                return
+            raw = np.asarray(arr)
+            if require_integer and raw.dtype.kind not in "iu":
+                raise XTBloomValueError(
+                    f"initial_state.{attr_name} must have an integer dtype"
+                )
+            if raw.shape != expected_shape:
+                raise XTBloomValueError(
+                    f"initial_state.{attr_name} must have shape {expected_shape}, "
+                    f"got {raw.shape}"
+                )
+            owner = np.ascontiguousarray(raw, dtype=dtype)
             keepalive.append(owner)
             setattr(
                 view_struct,
@@ -2304,15 +2337,43 @@ def _execute_gfn2_scc_transaction(
                 ),
             )
 
-        bind_view_const("shell_offsets", initial_state.shell_offsets, np.int64)
-        bind_view_const("orbital_offsets", initial_state.orbital_offsets, np.int64)
         bind_view_const(
-            "valence_electrons", initial_state.valence_electrons, np.float64
+            "shell_offsets",
+            initial_state.shell_offsets,
+            np.int64,
+            (int(initial_state.batch_size) + 1,),
+            require_integer=True,
         )
-        bind_view_const("shell_charges", initial_state.shell_charges, np.float64)
-        bind_view_const("atomic_dipoles", initial_state.atomic_dipoles, np.float64)
         bind_view_const(
-            "atomic_quadrupoles", initial_state.atomic_quadrupoles, np.float64
+            "orbital_offsets",
+            initial_state.orbital_offsets,
+            np.int64,
+            (int(initial_state.batch_size) + 1,),
+            require_integer=True,
+        )
+        bind_view_const(
+            "valence_electrons",
+            initial_state.valence_electrons,
+            np.float64,
+            (int(initial_state.batch_size),),
+        )
+        bind_view_const(
+            "shell_charges",
+            initial_state.shell_charges,
+            np.float64,
+            (int(initial_state.total_spin_shells),),
+        )
+        bind_view_const(
+            "atomic_dipoles",
+            initial_state.atomic_dipoles,
+            np.float64,
+            (int(initial_state.total_spin_atoms), 3),
+        )
+        bind_view_const(
+            "atomic_quadrupoles",
+            initial_state.atomic_quadrupoles,
+            np.float64,
+            (int(initial_state.total_spin_atoms), 6),
         )
 
     export_struct: library.Gfn2SccStateExport | None = None
@@ -2469,10 +2530,29 @@ def _execute_gfn2_scc_transaction(
         ctypes.byref(export_struct) if export_struct is not None else None,
         ctypes.byref(obs_struct) if obs_struct is not None else None,
     )
+    if (
+        status == library.STATUS_INVALID_ARGUMENT
+        and options.scc_start_mode == library.SCC_START_WARM
+        and initial_state is None
+    ):
+        options.scc_start_mode = library.SCC_START_FRESH
+        status = library_instance.xtbloom_compute_gfn2_scc(
+            context_handle,
+            ctypes.byref(batch),
+            ctypes.byref(options),
+            None,
+            ctypes.byref(result),
+            ctypes.byref(export_struct) if export_struct is not None else None,
+            ctypes.byref(obs_struct) if obs_struct is not None else None,
+        )
     if status != library.STATUS_SUCCESS:
         _raise_gfn2_scc_status("xtbloom_compute_gfn2_scc", status)
 
-    context._warm_ready = bool(
+    if context._cached_plan_slot is not None:
+        context._cached_plan_slot.close()
+        context._cached_plan_slot = None
+    context._warm_ready = False
+    context._context_warm_ready = bool(
         np.all(per_system_status == library.STATUS_SUCCESS)
         and np.all(scc_converged == 1)
     )

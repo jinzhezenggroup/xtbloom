@@ -1713,6 +1713,11 @@ xtbloom_status_t xtbloom_compute_gfn2_scc(xtbloom_context_t* context, const xtbl
     return fail(XTBLOOM_STATUS_NOT_SUPPORTED,
                 "GFN2 SCC initial-state transactions are supported only on CPU contexts");
   }
+  if (context->implementation->external_energy_callback != nullptr) {
+    return fail(XTBLOOM_STATUS_NOT_SUPPORTED,
+                "GFN2 SCC initial-state transactions are not supported when an external energy "
+                "callback is attached to the context");
+  }
   if (initial_state != nullptr &&
       !valid_header(initial_state, XTBLOOM_GFN2_SCC_STATE_VIEW_V1_SIZE)) {
     return fail(XTBLOOM_STATUS_INVALID_ARGUMENT,

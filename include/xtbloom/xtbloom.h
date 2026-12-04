@@ -1217,7 +1217,7 @@ typedef struct xtbloom_gfn2_scc_state_view {
   xtbloom_const_buffer_t shell_offsets;
   xtbloom_const_buffer_t orbital_offsets;
   xtbloom_const_buffer_t valence_electrons;
-  /* Required caller-owned host buffers when batch_size > 0:
+  /* Required caller-owned host buffers (batch_size >= 1):
    * shell_charges [total_spin_shells] double,
    * atomic_dipoles [total_spin_atoms * 3] double,
    * atomic_quadrupoles [total_spin_atoms * 6] double. */
@@ -1249,7 +1249,7 @@ typedef struct xtbloom_gfn2_scc_state_export {
   xtbloom_buffer_t shell_offsets;
   xtbloom_buffer_t orbital_offsets;
   xtbloom_buffer_t valence_electrons;
-  /* Required caller-owned host state outputs when batch_size > 0. */
+  /* Required caller-owned host state outputs (batch_size >= 1). */
   xtbloom_buffer_t shell_charges;
   xtbloom_buffer_t atomic_dipoles;
   xtbloom_buffer_t atomic_quadrupoles;

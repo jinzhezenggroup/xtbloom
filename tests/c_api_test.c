@@ -709,6 +709,19 @@ static int check_gfn2_scc_descriptors_and_probes(xtbloom_context_t* cpu_context)
     return 0;
   }
 
+  /* Verify future-extended (sizeof + 16) initializers never write beyond the V1
+   * layout known by this library version. */
+  uint8_t ext_info[sizeof(xtbloom_gfn2_scc_state_info_t) + 32u];
+  memset(ext_info, 0xa5, sizeof(ext_info));
+  if (xtbloom_gfn2_scc_state_info_init((xtbloom_gfn2_scc_state_info_t*)ext_info,
+                                       sizeof(xtbloom_gfn2_scc_state_info_t) + 16u) !=
+      XTBLOOM_STATUS_SUCCESS) {
+    return 0;
+  }
+  for (size_t i = sizeof(xtbloom_gfn2_scc_state_info_t); i < sizeof(ext_info); ++i) {
+    if (ext_info[i] != 0xa5u) return 0;
+  }
+
   /* Query state metadata on H2 without requiring an LP64 linear-algebra runtime. */
   const int64_t atom_offsets[2] = {0, 2};
   const int32_t atomic_numbers[2] = {1, 1};
@@ -754,6 +767,28 @@ static int check_gfn2_scc_descriptors_and_probes(xtbloom_context_t* cpu_context)
       info.total_hamiltonian_elements != 4 || info.representation_hash == 0u ||
       shell_offsets[0] != 0 || shell_offsets[1] != 2 || orbital_offsets[0] != 0 ||
       orbital_offsets[1] != 2 || valence_electrons[0] != 2.0) {
+    return 0;
+  }
+
+  /* Query into a future-sized info struct preserves struct_size and trailing suffix bytes. */
+  memset(ext_info + sizeof(xtbloom_gfn2_scc_state_info_t), 0x5au, 16u);
+  if (xtbloom_gfn2_scc_query_state_info(&batch, &options, (xtbloom_gfn2_scc_state_info_t*)ext_info,
+                                        shell_buf, orb_buf, nel_buf) != XTBLOOM_STATUS_SUCCESS ||
+      ((xtbloom_gfn2_scc_state_info_t*)ext_info)->struct_size !=
+          sizeof(xtbloom_gfn2_scc_state_info_t) + 16u) {
+    return 0;
+  }
+  for (size_t i = sizeof(xtbloom_gfn2_scc_state_info_t);
+       i < sizeof(xtbloom_gfn2_scc_state_info_t) + 16u; ++i) {
+    if (ext_info[i] != 0x5au) return 0;
+  }
+
+  /* batch_size == 0 is rejected consistently with xtbloom_compute. */
+  xtbloom_batch_t zero_batch = batch;
+  zero_batch.batch_size = 0;
+  zero_batch.total_atoms = 0;
+  if (xtbloom_gfn2_scc_query_state_info(&zero_batch, &options, &info, shell_buf, orb_buf,
+                                        nel_buf) != XTBLOOM_STATUS_INVALID_ARGUMENT) {
     return 0;
   }
 

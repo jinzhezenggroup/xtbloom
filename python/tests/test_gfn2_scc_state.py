@@ -203,17 +203,61 @@ def test_singlepoint_custom_state_and_fail_closed_validation() -> None:
         with pytest.raises(XTBloomValueError, match="NaN or infinity"):
             calc.singlepoint_gfn2_scc(initial_state=nan_state)
 
-        # Truncated buffer fails closed with XTBloomValueError.
-        short_state = Gfn2SccState.from_info(
-            info,
-            shell_charges=np.zeros(3, dtype=np.float64),
+        # Truncated or transposed buffers fail closed with XTBloomValueError.
+        with pytest.raises(XTBloomValueError, match="shell_charges must have shape"):
+            Gfn2SccState.from_info(
+                info,
+                shell_charges=np.zeros(3, dtype=np.float64),
+                atomic_dipoles=custom.atomic_dipoles,
+                atomic_quadrupoles=custom.atomic_quadrupoles,
+            )
+        with pytest.raises(XTBloomValueError, match="atomic_dipoles must have shape"):
+            Gfn2SccState.from_info(
+                info,
+                shell_charges=custom.shell_charges,
+                atomic_dipoles=np.zeros((3, 3), dtype=np.float64)[:2].T,
+                atomic_quadrupoles=custom.atomic_quadrupoles,
+            )
+
+        # Direct Gfn2SccState with transposed/empty/float-offset arrays is rejected.
+        transposed_dip = Gfn2SccState(
+            schema_version=info.schema_version,
+            model=info.model,
+            batch_size=info.batch_size,
+            total_atoms=info.total_atoms,
+            total_shells=info.total_shells,
+            total_orbitals=info.total_orbitals,
+            total_spin_shells=info.total_spin_shells,
+            total_spin_atoms=info.total_spin_atoms,
+            representation_hash=info.representation_hash,
+            shell_charges=custom.shell_charges,
+            atomic_dipoles=np.zeros((3, 4), dtype=np.float64)[:, :3],
+            atomic_quadrupoles=custom.atomic_quadrupoles,
+            shell_offsets=np.empty(0, dtype=np.int64),
+        )
+        with pytest.raises(XTBloomValueError, match="shell_offsets must have shape"):
+            calc.singlepoint_gfn2_scc(initial_state=transposed_dip)
+
+        float_offsets = Gfn2SccState(
+            schema_version=info.schema_version,
+            model=info.model,
+            batch_size=info.batch_size,
+            total_atoms=info.total_atoms,
+            total_shells=info.total_shells,
+            total_orbitals=info.total_orbitals,
+            total_spin_shells=info.total_spin_shells,
+            total_spin_atoms=info.total_spin_atoms,
+            representation_hash=info.representation_hash,
+            shell_charges=custom.shell_charges,
             atomic_dipoles=custom.atomic_dipoles,
             atomic_quadrupoles=custom.atomic_quadrupoles,
+            shell_offsets=np.array([0.0, 4.0], dtype=np.float64),
         )
-        with pytest.raises(XTBloomValueError):
-            calc.singlepoint_gfn2_scc(initial_state=short_state)
+        with pytest.raises(XTBloomValueError, match="integer dtype"):
+            calc.singlepoint_gfn2_scc(initial_state=float_offsets)
 
-    # warm_start=True + initial_state fails closed.
+    # warm_start=True + initial_state fails closed; initial_state=None interleaves
+    # cleanly with singlepoint() and falls back to FRESH on charge/policy changes.
     with Calculator(
         "GFN2-xTB", water.numbers, water.positions, backend="cpu", warm_start=True
     ) as warm_calc:
@@ -226,6 +270,16 @@ def test_singlepoint_custom_state_and_fail_closed_validation() -> None:
         )
         with pytest.raises(XTBloomValueError, match="SCC_START_FRESH"):
             warm_calc.singlepoint_gfn2_scc(initial_state=zero_state)
+
+        r0 = warm_calc.singlepoint()
+        r1 = warm_calc.singlepoint_gfn2_scc()
+        assert r1.result.energy == pytest.approx(r0.energy, abs=1.0e-10)
+        warm_calc.update(positions=water.positions + 0.002)
+        r2 = warm_calc.singlepoint_gfn2_scc()
+        assert r2.result.scc_converged
+        warm_calc.update(charge=1.0, uhf=1)
+        r3 = warm_calc.singlepoint_gfn2_scc()
+        assert r3.result.scc_converged
 
     # GFN1-xTB and periodic charge response fail closed with XTBloomNotSupportedError.
     with Calculator("GFN1-xTB", water.numbers, water.positions, backend="cpu") as gfn1:
