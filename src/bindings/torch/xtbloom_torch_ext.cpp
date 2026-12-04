@@ -109,6 +109,8 @@ struct XTBloomApi {
                      xtbloom_batch_result_t*);
   int32_t (*plan_create)(xtbloom_context_t*, const xtbloom_batch_t*,
                          const xtbloom_compute_options_t*, xtbloom_plan_t**);
+  int32_t (*plan_compute)(xtbloom_plan_t*, const xtbloom_batch_t*, const xtbloom_compute_options_t*,
+                          xtbloom_batch_result_t*);
   void (*plan_destroy)(xtbloom_plan_t*);
   int32_t (*request_info_init)(xtbloom_request_info_t*, size_t);
   int32_t (*request_create)(xtbloom_context_t*, xtbloom_request_t**);
@@ -296,6 +298,10 @@ const XTBloomApi& xtbloom_api() {
         reinterpret_cast<int32_t (*)(xtbloom_context_t*, const xtbloom_batch_t*,
                                      const xtbloom_compute_options_t*, xtbloom_plan_t**)>(
             resolve_symbol(handle, "xtbloom_plan_create"));
+    api->plan_compute =
+        reinterpret_cast<int32_t (*)(xtbloom_plan_t*, const xtbloom_batch_t*,
+                                     const xtbloom_compute_options_t*, xtbloom_batch_result_t*)>(
+            resolve_symbol(handle, "xtbloom_plan_compute"));
     api->plan_destroy =
         reinterpret_cast<void (*)(xtbloom_plan_t*)>(resolve_symbol(handle, "xtbloom_plan_destroy"));
     api->request_info_init = reinterpret_cast<int32_t (*)(xtbloom_request_info_t*, size_t)>(
@@ -590,17 +596,15 @@ struct PlanSlot {
   bool completion_in_progress = false;
   std::uint64_t submission_id = 0;
   RetainedTensors retained;
-  std::vector<double> atomic_charges;
   std::vector<int32_t> scc_iterations;
   std::vector<std::uint8_t> scc_converged;
   std::vector<int32_t> per_system_status;
 
   PlanSlot(const XTBloomApi& selected_api, ContextState& selected_context,
-           PlanGroup& selected_group, int64_t nsystems, int64_t natoms)
+           PlanGroup& selected_group, int64_t nsystems)
       : api(&selected_api),
         context(&selected_context),
         group(&selected_group),
-        atomic_charges(static_cast<size_t>(natoms)),
         scc_iterations(static_cast<size_t>(nsystems)),
         scc_converged(static_cast<size_t>(nsystems)),
         per_system_status(static_cast<size_t>(nsystems)) {}
@@ -701,8 +705,6 @@ class TorchRequestPool {
       bind_output(&result.forces, out_forces.mutable_data_ptr(),
                   static_cast<size_t>(plan_key.natoms * 3) * sizeof(double),
                   XTBLOOM_MEMORY_CUDA_DEVICE);
-      bind_output(&result.atomic_charges, slot->atomic_charges.data(),
-                  slot->atomic_charges.size() * sizeof(double), XTBLOOM_MEMORY_HOST);
       bind_output(&result.scc_iterations, slot->scc_iterations.data(),
                   slot->scc_iterations.size() * sizeof(int32_t), XTBLOOM_MEMORY_HOST);
       bind_output(&result.scc_converged, slot->scc_converged.data(),
@@ -1134,8 +1136,7 @@ class TorchRequestPool {
 
   std::shared_ptr<PlanSlot> make_slot(PlanGroup& group, const xtbloom_batch_t& batch,
                                       const xtbloom_compute_options_t& options) {
-    auto slot = std::make_shared<PlanSlot>(api_, *group.context, group, group.key.nsystems,
-                                           group.key.natoms);
+    auto slot = std::make_shared<PlanSlot>(api_, *group.context, group, group.key.nsystems);
     int32_t status = api_.plan_create(group.context->context, &batch, &options, &slot->plan);
     if (status != XTBLOOM_STATUS_SUCCESS) {
       const char* detail = api_.get_last_error();
@@ -1602,6 +1603,243 @@ std::shared_ptr<TorchRequestPoolHolder> torch_request_pool(const XTBloomApi& api
   return holder;
 }
 
+// Bounded, fork-safe, TLS-free lease pool of CPU contexts and fixed-topology
+// plans for synchronous host inference. Avoiding `thread_local` prevents GCC
+// from emitting `__tls_get_addr` (`DT_NEEDED: ld-linux-x86-64.so.2`), which
+// violates the Torch stable-ABI linkage gate. Each leased Slot owns an
+// independent `xtbloom_context_t*` and up to 4 LRU `xtbloom_plan_t*` handles
+// and executes outside the pool mutex. Tagging the heap pool with its creator
+// PID ensures a forked child intentionally leaks inherited parent pointers
+// instead of locking an inherited mutex or joining non-existent worker threads.
+class CpuSyncPlanPool {
+ public:
+  explicit CpuSyncPlanPool(std::uint64_t owner_pid) : owner_process_id_(owner_pid) {}
+
+  std::uint64_t owner_process_id() const noexcept { return owner_process_id_; }
+
+  bool try_execute(const XTBloomApi& api, const ContextKey& context_key, const PlanKey& plan_key,
+                   const xtbloom_batch_t& batch, const xtbloom_compute_options_t& options,
+                   xtbloom_batch_result_t& result) {
+    if (api.plan_create == nullptr || api.plan_compute == nullptr || api.plan_destroy == nullptr) {
+      return false;
+    }
+
+    std::unique_ptr<Slot> slot = acquire_slot(api, context_key);
+    if (!slot) {
+      return false;
+    }
+    SlotReturnGuard return_guard(this, slot);
+
+    if (slot->context == nullptr) {
+      xtbloom_context_options_t context_options;
+      check_status(api.context_options_init(&context_options, sizeof(context_options)),
+                   "xtbloom_context_options_init");
+      context_options.backend = static_cast<xtbloom_backend_t>(context_key.backend);
+      context_options.device_id = static_cast<int32_t>(context_key.device);
+      context_options.cpu_threads = static_cast<int32_t>(context_key.cpu_threads);
+      context_options.stream =
+          context_key.stream > 0
+              ? reinterpret_cast<void*>(static_cast<uintptr_t>(context_key.stream))
+              : nullptr;
+
+      xtbloom_context_t* raw_context = nullptr;
+      int32_t context_status = api.context_create(&context_options, &raw_context);
+      if (context_status != XTBLOOM_STATUS_SUCCESS && context_key.backend == XTBLOOM_BACKEND_AUTO &&
+          context_key.device < 0 && context_options.stream != nullptr) {
+        if (raw_context != nullptr) {
+          api.context_destroy(raw_context);
+          raw_context = nullptr;
+        }
+        context_options.stream = nullptr;
+        context_status = api.context_create(&context_options, &raw_context);
+      }
+      check_status(context_status, "xtbloom_context_create");
+      if (api.context_get_backend(raw_context) != XTBLOOM_BACKEND_CPU) {
+        // AUTO resolved to CUDA on a GPU host with host tensors: execute
+        // immediately under RAII so no CUDA context outlives the call here.
+        return_guard.discard();
+        ContextGuard guard(raw_context);
+        check_status(api.compute(raw_context, &batch, &options, &result), "xtbloom_compute");
+        return true;
+      }
+      slot->context = raw_context;
+    }
+
+    for (auto iterator = slot->plans.begin(); iterator != slot->plans.end(); ++iterator) {
+      if (iterator->key == plan_key) {
+        iterator->last_used = ++slot->plan_clock;
+        const int32_t status = api.plan_compute(iterator->plan, &batch, &options, &result);
+        if (status == XTBLOOM_STATUS_SUCCESS) {
+          return true;
+        }
+        const char* detail = api.get_last_error();
+        const std::string detail_copy = detail != nullptr ? detail : "";
+        api.plan_destroy(iterator->plan);
+        slot->plans.erase(iterator);
+        STD_TORCH_CHECK(
+            false, "xtbloom_torch: ",
+            status_diagnostic(api, status, "xtbloom_plan_compute", detail_copy.c_str()));
+      }
+    }
+
+    xtbloom_plan_t* raw_plan = nullptr;
+    const int32_t plan_status = api.plan_create(slot->context, &batch, &options, &raw_plan);
+    if (plan_status == XTBLOOM_STATUS_NOT_SUPPORTED ||
+        plan_status == XTBLOOM_STATUS_NOT_IMPLEMENTED) {
+      if (raw_plan != nullptr) api.plan_destroy(raw_plan);
+      check_status(api.compute(slot->context, &batch, &options, &result), "xtbloom_compute");
+      return true;
+    }
+    check_status(plan_status, "xtbloom_plan_create");
+
+    if (slot->plans.size() >= kMaximumCachedPlansPerSlot) {
+      auto oldest_plan = std::min_element(
+          slot->plans.begin(), slot->plans.end(),
+          [](const CachedPlan& a, const CachedPlan& b) { return a.last_used < b.last_used; });
+      api.plan_destroy(oldest_plan->plan);
+      slot->plans.erase(oldest_plan);
+    }
+    slot->plans.push_back(CachedPlan{plan_key, raw_plan, ++slot->plan_clock});
+    check_status(api.plan_compute(raw_plan, &batch, &options, &result), "xtbloom_plan_compute");
+    return true;
+  }
+
+  void drain_idle() {
+    std::vector<std::unique_ptr<Slot>> drained;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      drained.swap(idle_slots_);
+      ++generation_;
+    }
+    drained.clear();
+  }
+
+ private:
+  static constexpr size_t kMaximumIdleSlots = 8;
+  static constexpr size_t kMaximumLeasedPlusIdlePerKey = 4;
+  static constexpr size_t kMaximumCachedPlansPerSlot = 4;
+
+  struct CachedPlan {
+    PlanKey key{};
+    xtbloom_plan_t* plan = nullptr;
+    std::uint64_t last_used = 0;
+  };
+
+  struct Slot {
+    const XTBloomApi* api = nullptr;
+    ContextKey key{};
+    xtbloom_context_t* context = nullptr;
+    std::uint64_t last_used = 0;
+    std::uint64_t plan_clock = 0;
+    std::uint64_t generation = 0;
+    std::vector<CachedPlan> plans;
+
+    ~Slot() {
+      for (CachedPlan& entry : plans) {
+        if (entry.plan != nullptr) api->plan_destroy(entry.plan);
+      }
+      if (context != nullptr) api->context_destroy(context);
+    }
+  };
+
+  class SlotReturnGuard {
+   public:
+    SlotReturnGuard(CpuSyncPlanPool* pool, std::unique_ptr<Slot>& slot) noexcept
+        : pool_(pool), slot_(slot), discard_(false) {}
+
+    ~SlotReturnGuard() {
+      if (!slot_) return;
+      if (discard_ || slot_->context == nullptr) {
+        pool_->abandon_slot(*slot_);
+        slot_.reset();
+        return;
+      }
+      pool_->release_slot(std::move(slot_));
+    }
+
+    void discard() noexcept { discard_ = true; }
+
+   private:
+    CpuSyncPlanPool* pool_;
+    std::unique_ptr<Slot>& slot_;
+    bool discard_;
+  };
+
+  std::unique_ptr<Slot> acquire_slot(const XTBloomApi& api, const ContextKey& key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto iterator = idle_slots_.begin(); iterator != idle_slots_.end(); ++iterator) {
+      if ((*iterator)->api == &api && (*iterator)->key == key) {
+        std::unique_ptr<Slot> found = std::move(*iterator);
+        idle_slots_.erase(iterator);
+        found->generation = generation_;
+        ++leased_count_;
+        return found;
+      }
+    }
+    if (leased_count_ >= kMaximumLeasedPlusIdlePerKey) {
+      return nullptr;
+    }
+    auto created = std::make_unique<Slot>();
+    created->api = &api;
+    created->key = key;
+    created->generation = generation_;
+    ++leased_count_;
+    return created;
+  }
+
+  void abandon_slot(const Slot&) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (leased_count_ > 0) --leased_count_;
+  }
+
+  void release_slot(std::unique_ptr<Slot> slot) {
+    std::unique_ptr<Slot> evicted;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (leased_count_ > 0) --leased_count_;
+      if (slot->generation != generation_) {
+        evicted = std::move(slot);
+      } else {
+        if (idle_slots_.size() >= kMaximumIdleSlots) {
+          auto oldest =
+              std::min_element(idle_slots_.begin(), idle_slots_.end(),
+                               [](const std::unique_ptr<Slot>& a, const std::unique_ptr<Slot>& b) {
+                                 return a->last_used < b->last_used;
+                               });
+          evicted = std::move(*oldest);
+          idle_slots_.erase(oldest);
+        }
+        slot->last_used = ++clock_;
+        idle_slots_.push_back(std::move(slot));
+      }
+    }
+    evicted.reset();
+  }
+
+  const std::uint64_t owner_process_id_;
+  std::mutex mutex_;
+  std::uint64_t clock_ = 0;
+  std::uint64_t generation_ = 0;
+  size_t leased_count_ = 0;
+  std::vector<std::unique_ptr<Slot>> idle_slots_;
+};
+
+std::atomic<CpuSyncPlanPool*> live_cpu_sync_plan_pool{nullptr};
+
+CpuSyncPlanPool& cpu_sync_plan_pool() {
+  const std::uint64_t pid = current_process_id();
+  CpuSyncPlanPool* current = live_cpu_sync_plan_pool.load(std::memory_order_acquire);
+  while (current == nullptr || current->owner_process_id() != pid) {
+    auto* candidate = new CpuSyncPlanPool(pid);
+    if (live_cpu_sync_plan_pool.compare_exchange_strong(
+            current, candidate, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      return *candidate;
+    }
+    delete candidate;
+  }
+  return *current;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -1735,8 +1973,10 @@ std::tuple<Tensor, Tensor, std::int64_t> xtbloom_torch_forward(
   xtbloom_compute_options_t options;
   check_status(api.compute_options_init(&options, sizeof(options)), "xtbloom_compute_options_init");
   options.model = static_cast<xtbloom_model_t>(model);
-  options.flags = static_cast<uint32_t>(XTBLOOM_COMPUTE_ENERGY | XTBLOOM_COMPUTE_FORCES |
-                                        XTBLOOM_COMPUTE_ATOMIC_CHARGES);
+  // xtbloom_torch exposes only (energies, forces) and dE/dR = -F; omit
+  // XTBLOOM_COMPUTE_ATOMIC_CHARGES so neither backend stages or downloads
+  // unused Mulliken charge outputs.
+  options.flags = static_cast<uint32_t>(XTBLOOM_COMPUTE_ENERGY | XTBLOOM_COMPUTE_FORCES);
   options.max_scc_iterations = static_cast<int32_t>(max_scc_iterations);
   options.charge_tolerance = charge_tolerance;
   options.energy_tolerance = energy_tolerance;
@@ -1745,6 +1985,25 @@ std::tuple<Tensor, Tensor, std::int64_t> xtbloom_torch_forward(
   options.scc_mixer_history = static_cast<int32_t>(scc_mixer_history);
   options.scc_mixer_damping = scc_mixer_damping;
   options.determinism = static_cast<xtbloom_determinism_t>(determinism);
+
+  const PlanKey plan_key{
+      nsystems,
+      natoms,
+      model,
+      {topology_identity(atom_offsets, atom_offsets_version),
+       topology_identity(atomic_numbers, atomic_numbers_version),
+       topology_identity(molecular_charges, molecular_charges_version),
+       topology_identity(unpaired_electrons, unpaired_electrons_version),
+       topology_identity(spin_channels, spin_channels_version)},
+      max_scc_iterations,
+      double_bits(charge_tolerance),
+      double_bits(energy_tolerance),
+      double_bits(options.electronic_temperature),
+      scc_mixer,
+      scc_mixer_history,
+      double_bits(scc_mixer_damping),
+      determinism,
+  };
 
   if (use_request_path) {
     STD_TORCH_CHECK(any_cuda && cuda_device_index >= 0,
@@ -1758,24 +2017,6 @@ std::tuple<Tensor, Tensor, std::int64_t> xtbloom_torch_forward(
     // owner, so deferred failures cannot disappear across configuration-only
     // changes on that stream.
     const ContextKey context_key{XTBLOOM_BACKEND_CUDA, cuda_device_index, 1, stream};
-    const PlanKey plan_key{
-        nsystems,
-        natoms,
-        model,
-        {topology_identity(atom_offsets, atom_offsets_version),
-         topology_identity(atomic_numbers, atomic_numbers_version),
-         topology_identity(molecular_charges, molecular_charges_version),
-         topology_identity(unpaired_electrons, unpaired_electrons_version),
-         topology_identity(spin_channels, spin_channels_version)},
-        max_scc_iterations,
-        double_bits(charge_tolerance),
-        double_bits(energy_tolerance),
-        double_bits(options.electronic_temperature),
-        scc_mixer,
-        scc_mixer_history,
-        double_bits(scc_mixer_damping),
-        determinism,
-    };
     const std::array<Tensor, 13> retained = {
         positions,
         atomic_numbers,
@@ -1796,9 +2037,46 @@ std::tuple<Tensor, Tensor, std::int64_t> xtbloom_torch_forward(
     return {out_energies, out_forces, submission_id};
   }
 
-  // --- synchronous context ---------------------------------------------------
-  // CPU, host-output CUDA, and native libraries predating the additive request
-  // ABI retain the established immediate-error path.
+  // --- result ------------------------------------------------------------------
+  // energies/forces go straight into the caller's out tensors (zero copy).
+  // Diagnostics use small host buffers that the C ABI always requires; a CUDA
+  // compute still accepts host result buffers, matching historical diagnostics.
+  std::vector<int32_t> scc_iterations(static_cast<size_t>(nsystems));
+  std::vector<uint8_t> scc_converged(static_cast<size_t>(nsystems));
+  std::vector<int32_t> per_system_status(static_cast<size_t>(nsystems));
+
+  auto bind_output = [](xtbloom_buffer_t* buffer, void* data, size_t bytes,
+                        xtbloom_memory_space_t space) {
+    buffer->data = data;
+    buffer->size_bytes = bytes;
+    buffer->memory_space = space;
+    buffer->reserved = 0;
+  };
+
+  xtbloom_batch_result_t result;
+  check_status(api.batch_result_init(&result, sizeof(result)), "xtbloom_batch_result_init");
+  bind_output(&result.energies, out_energies.mutable_data_ptr(),
+              static_cast<size_t>(nsystems) * sizeof(double), memory_space_of(out_energies));
+  bind_output(&result.forces, out_forces.mutable_data_ptr(),
+              static_cast<size_t>(natoms * 3) * sizeof(double), memory_space_of(out_forces));
+  bind_output(&result.scc_iterations, scc_iterations.data(),
+              scc_iterations.size() * sizeof(int32_t), XTBLOOM_MEMORY_HOST);
+  bind_output(&result.scc_converged, scc_converged.data(), scc_converged.size() * sizeof(uint8_t),
+              XTBLOOM_MEMORY_HOST);
+  bind_output(&result.per_system_status, per_system_status.data(),
+              per_system_status.size() * sizeof(int32_t), XTBLOOM_MEMORY_HOST);
+
+  if (!any_cuda && (backend == XTBLOOM_BACKEND_CPU || backend == XTBLOOM_BACKEND_AUTO)) {
+    const ContextKey cpu_context_key{backend, device_id, cpu_threads,
+                                     backend == XTBLOOM_BACKEND_CPU ? 0 : stream};
+    if (cpu_sync_plan_pool().try_execute(api, cpu_context_key, plan_key, batch, options, result)) {
+      return {out_energies, out_forces, 0};
+    }
+  }
+
+  // --- synchronous fallback context --------------------------------------------
+  // Host-output CUDA and native libraries predating xtbloom_plan_compute retain
+  // the per-call synchronous context path.
   xtbloom_context_options_t context_options;
   check_status(api.context_options_init(&context_options, sizeof(context_options)),
                "xtbloom_context_options_init");
@@ -1812,10 +2090,6 @@ std::tuple<Tensor, Tensor, std::int64_t> xtbloom_torch_forward(
   int32_t context_status = api.context_create(&context_options, &context);
   if (context_status != XTBLOOM_STATUS_SUCCESS && backend == XTBLOOM_BACKEND_AUTO && !any_cuda &&
       device_id < 0 && context_options.stream != nullptr) {
-    // AUTO with all-host tensors may legitimately resolve to CPU in a CPU-only
-    // xtbloom build. Python cannot know that resolution before the context is
-    // created, so it supplies Torch's current CUDA stream as a candidate. Retry
-    // without that candidate to preserve AUTO's established CPU fallback.
     if (context != nullptr) {
       api.context_destroy(context);
       context = nullptr;
@@ -1837,39 +2111,6 @@ std::tuple<Tensor, Tensor, std::int64_t> xtbloom_torch_forward(
                     cuda_device_index, " does not match the context device ", resolved_device);
   }
 
-  // --- result ------------------------------------------------------------------
-  // energies/forces go straight into the caller's out tensors (zero copy).
-  // Diagnostics and the (unreported) atomic charges use small host buffers
-  // that the C ABI always requires; a CUDA compute still accepts host result
-  // buffers, matching the historical per-call host diagnostics.
-  std::vector<int32_t> scc_iterations(static_cast<size_t>(nsystems));
-  std::vector<uint8_t> scc_converged(static_cast<size_t>(nsystems));
-  std::vector<int32_t> per_system_status(static_cast<size_t>(nsystems));
-  std::vector<double> atomic_charges(static_cast<size_t>(natoms));
-
-  auto bind_output = [](xtbloom_buffer_t* buffer, void* data, size_t bytes,
-                        xtbloom_memory_space_t space) {
-    buffer->data = data;
-    buffer->size_bytes = bytes;
-    buffer->memory_space = space;
-    buffer->reserved = 0;
-  };
-
-  xtbloom_batch_result_t result;
-  check_status(api.batch_result_init(&result, sizeof(result)), "xtbloom_batch_result_init");
-  bind_output(&result.energies, out_energies.mutable_data_ptr(),
-              static_cast<size_t>(nsystems) * sizeof(double), memory_space_of(out_energies));
-  bind_output(&result.forces, out_forces.mutable_data_ptr(),
-              static_cast<size_t>(natoms * 3) * sizeof(double), memory_space_of(out_forces));
-  bind_output(&result.atomic_charges, atomic_charges.data(), atomic_charges.size() * sizeof(double),
-              XTBLOOM_MEMORY_HOST);
-  bind_output(&result.scc_iterations, scc_iterations.data(),
-              scc_iterations.size() * sizeof(int32_t), XTBLOOM_MEMORY_HOST);
-  bind_output(&result.scc_converged, scc_converged.data(), scc_converged.size() * sizeof(uint8_t),
-              XTBLOOM_MEMORY_HOST);
-  bind_output(&result.per_system_status, per_system_status.data(),
-              per_system_status.size() * sizeof(int32_t), XTBLOOM_MEMORY_HOST);
-
   check_status(api.compute(context, &batch, &options, &result), "xtbloom_compute");
 
   return {out_energies, out_forces, 0};
@@ -1889,6 +2130,11 @@ void xtbloom_torch_wait(std::int64_t submission_id) {
 
 void xtbloom_torch_shutdown() {
   const auto process_id = current_process_id();
+  if (auto* cpu_pool = live_cpu_sync_plan_pool.load(std::memory_order_acquire)) {
+    if (cpu_pool->owner_process_id() == process_id) {
+      cpu_pool->drain_idle();
+    }
+  }
   if (!xtbloom::torch_detail::close_request_pool_admission(
           torch_request_pool_owner_pid, torch_request_pool_shutdown_pid, process_id))
     return;

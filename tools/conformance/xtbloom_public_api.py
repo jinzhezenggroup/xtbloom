@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import ctypes.util
+import importlib.util
 import math
 import struct
 import sys
@@ -24,162 +25,66 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
-    from types import TracebackType
+    from types import ModuleType, TracebackType
 
 import gfn1_conformance
 import periodic_gfn2
 import xtbloom_conformance as conformance
 
-XTBLOOM_STATUS_SUCCESS = 0
-XTBLOOM_STATUS_BACKEND_UNAVAILABLE = 2
-XTBLOOM_BACKEND_CPU = 1
-XTBLOOM_BACKEND_CUDA = 2
-XTBLOOM_MEMORY_HOST = 0
-XTBLOOM_MEMORY_CUDA_DEVICE = 1
-XTBLOOM_MODEL_GFN1_XTB = 1
-XTBLOOM_MODEL_GFN2_XTB = 2
-XTBLOOM_SCC_START_FRESH = 1
-XTBLOOM_SCC_START_WARM = 2
-XTBLOOM_COMPUTE_ENERGY = 1 << 0
-XTBLOOM_COMPUTE_FORCES = 1 << 1
-XTBLOOM_COMPUTE_ATOMIC_CHARGES = 1 << 2
-XTBLOOM_COMPUTE_POINT_CHARGE_FORCES = 1 << 3
-XTBLOOM_COMPUTE_DIPOLE_MOMENTS = 1 << 4
-XTBLOOM_COMPUTE_STRAIN_DERIVATIVES = 1 << 5
-XTBLOOM_RESULT_DIPOLE_MOMENTS = 1 << 4
-XTBLOOM_RESULT_STRAIN_DERIVATIVES = 1 << 5
-XTBLOOM_KELVIN_TO_HARTREE = 3.166808578545117e-6
 
-XTBLOOM_INTERACTION_ELECTRIC_FIELD = 0x0101
+def _load_abi_types() -> ModuleType:
+    """Load the pure-stdlib ABI definitions without importing ``xtbloom``/NumPy."""
+    existing = sys.modules.get("xtbloom._abi_types") or sys.modules.get(
+        "_xtbloom_abi_types"
+    )
+    if existing is not None:
+        return existing
+    abi_path = (
+        Path(__file__).resolve().parents[2] / "python" / "xtbloom" / "_abi_types.py"
+    )
+    spec = importlib.util.spec_from_file_location("_xtbloom_abi_types", abi_path)
+    if spec is None or spec.loader is None:
+        raise conformance.ConformanceError(f"cannot load ABI mirror module: {abi_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["_xtbloom_abi_types"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_ABI = _load_abi_types()
+
+XTBLOOM_STATUS_SUCCESS = _ABI.STATUS_SUCCESS
+XTBLOOM_STATUS_BACKEND_UNAVAILABLE = _ABI.STATUS_BACKEND_UNAVAILABLE
+XTBLOOM_BACKEND_CPU = _ABI.BACKEND_CPU
+XTBLOOM_BACKEND_CUDA = _ABI.BACKEND_CUDA
+XTBLOOM_MEMORY_HOST = _ABI.MEMORY_HOST
+XTBLOOM_MEMORY_CUDA_DEVICE = _ABI.MEMORY_CUDA_DEVICE
+XTBLOOM_MODEL_GFN1_XTB = _ABI.MODEL_GFN1_XTB
+XTBLOOM_MODEL_GFN2_XTB = _ABI.MODEL_GFN2_XTB
+XTBLOOM_SCC_START_FRESH = _ABI.SCC_START_FRESH
+XTBLOOM_SCC_START_WARM = _ABI.SCC_START_WARM
+XTBLOOM_COMPUTE_ENERGY = _ABI.COMPUTE_ENERGY
+XTBLOOM_COMPUTE_FORCES = _ABI.COMPUTE_FORCES
+XTBLOOM_COMPUTE_ATOMIC_CHARGES = _ABI.COMPUTE_ATOMIC_CHARGES
+XTBLOOM_COMPUTE_POINT_CHARGE_FORCES = _ABI.COMPUTE_POINT_CHARGE_FORCES
+XTBLOOM_COMPUTE_DIPOLE_MOMENTS = _ABI.COMPUTE_DIPOLE_MOMENTS
+XTBLOOM_COMPUTE_STRAIN_DERIVATIVES = _ABI.COMPUTE_STRAIN_DERIVATIVES
+XTBLOOM_RESULT_DIPOLE_MOMENTS = _ABI.RESULT_DIPOLE_MOMENTS
+XTBLOOM_RESULT_STRAIN_DERIVATIVES = _ABI.RESULT_STRAIN_DERIVATIVES
+XTBLOOM_KELVIN_TO_HARTREE = _ABI.KELVIN_TO_HARTREE
+XTBLOOM_INTERACTION_ELECTRIC_FIELD = _ABI.INTERACTION_ELECTRIC_FIELD
+
+ContextOptions = _ABI.ContextOptions
+ConstBuffer = _ABI.ConstBuffer
+Buffer = _ABI.Buffer
+Batch = _ABI.Batch
+Interaction = _ABI.Interaction
+ComputeOptions = _ABI.ComputeOptions
+BatchResult = _ABI.BatchResult
 
 CUDA_SUCCESS = 0
 CUDA_MEMCPY_HOST_TO_DEVICE = 1
 CUDA_MEMCPY_DEVICE_TO_HOST = 2
-
-
-class ContextOptions(ctypes.Structure):
-    """ctypes mirror of ``xtbloom_context_options_t`` ABI version 1."""
-
-    _fields_ = [
-        ("struct_size", ctypes.c_uint32),
-        ("api_version", ctypes.c_uint32),
-        ("backend", ctypes.c_int32),
-        ("device_id", ctypes.c_int32),
-        ("cpu_threads", ctypes.c_int32),
-        ("reserved", ctypes.c_uint32),
-        ("stream", ctypes.c_void_p),
-    ]
-
-
-class ConstBuffer(ctypes.Structure):
-    """ctypes mirror of ``xtbloom_const_buffer_t``."""
-
-    _fields_ = [
-        ("data", ctypes.c_void_p),
-        ("size_bytes", ctypes.c_size_t),
-        ("memory_space", ctypes.c_int32),
-        ("reserved", ctypes.c_uint32),
-    ]
-
-
-class Buffer(ctypes.Structure):
-    """ctypes mirror of ``xtbloom_buffer_t``."""
-
-    _fields_ = [
-        ("data", ctypes.c_void_p),
-        ("size_bytes", ctypes.c_size_t),
-        ("memory_space", ctypes.c_int32),
-        ("reserved", ctypes.c_uint32),
-    ]
-
-
-class Batch(ctypes.Structure):
-    """ctypes mirror of ``xtbloom_batch_t`` through its ABI-v4 suffix."""
-
-    _fields_ = [
-        ("struct_size", ctypes.c_uint32),
-        ("api_version", ctypes.c_uint32),
-        ("batch_size", ctypes.c_int64),
-        ("total_atoms", ctypes.c_int64),
-        ("total_point_charges", ctypes.c_int64),
-        ("total_charge_response_elements", ctypes.c_int64),
-        ("atom_offsets", ConstBuffer),
-        ("atomic_numbers", ConstBuffer),
-        ("positions", ConstBuffer),
-        ("molecular_charges", ConstBuffer),
-        ("unpaired_electrons", ConstBuffer),
-        ("point_charge_offsets", ConstBuffer),
-        ("point_charge_positions", ConstBuffer),
-        ("point_charge_values", ConstBuffer),
-        ("point_charge_gammas", ConstBuffer),
-        ("atomic_potential_shifts", ConstBuffer),
-        ("charge_response_offsets", ConstBuffer),
-        ("charge_response_matrix", ConstBuffer),
-        ("spin_channels", ConstBuffer),
-        ("total_interactions", ctypes.c_int64),
-        ("interaction_descriptors", ConstBuffer),
-        ("interaction_payload", ConstBuffer),
-        ("cell_matrices", ConstBuffer),
-        ("periodic_axes", ConstBuffer),
-    ]
-
-
-class Interaction(ctypes.Structure):
-    """ctypes mirror of ``xtbloom_interaction_t`` (one attachment entry)."""
-
-    _fields_ = [
-        ("type", ctypes.c_int32),
-        ("flags", ctypes.c_uint32),
-        ("system_index", ctypes.c_int64),
-        ("payload_offset", ctypes.c_uint64),
-        ("payload_size", ctypes.c_uint64),
-    ]
-
-
-class ComputeOptions(ctypes.Structure):
-    """ctypes mirror of ``xtbloom_compute_options_t`` through ABI version 3."""
-
-    _fields_ = [
-        ("struct_size", ctypes.c_uint32),
-        ("api_version", ctypes.c_uint32),
-        ("model", ctypes.c_int32),
-        ("flags", ctypes.c_uint32),
-        ("max_scc_iterations", ctypes.c_int32),
-        ("reserved", ctypes.c_uint32),
-        ("charge_tolerance", ctypes.c_double),
-        ("energy_tolerance", ctypes.c_double),
-        ("electronic_temperature", ctypes.c_double),
-        ("scc_start_mode", ctypes.c_int32),
-        ("reserved_v2", ctypes.c_uint32),
-        ("scc_mixer", ctypes.c_int32),
-        ("scc_mixer_history", ctypes.c_int32),
-        ("scc_mixer_damping", ctypes.c_double),
-        ("determinism", ctypes.c_int32),
-        ("reserved_v3", ctypes.c_uint32),
-    ]
-
-
-class BatchResult(ctypes.Structure):
-    """ctypes mirror of ``xtbloom_batch_result_t`` through the ABI-v3 suffix."""
-
-    _fields_ = [
-        ("struct_size", ctypes.c_uint32),
-        ("api_version", ctypes.c_uint32),
-        ("flags", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32),
-        ("energies", Buffer),
-        ("forces", Buffer),
-        ("atomic_charges", Buffer),
-        ("point_charge_forces", Buffer),
-        ("scc_iterations", Buffer),
-        ("scc_converged", Buffer),
-        ("per_system_status", Buffer),
-        ("dipole_moments", Buffer),
-        ("quadrupole_moments", Buffer),
-        ("wiberg_orders", Buffer),
-        ("spin_populations", Buffer),
-        ("strain_derivatives", Buffer),
-    ]
 
 
 class BackendUnavailable(conformance.ConformanceError):

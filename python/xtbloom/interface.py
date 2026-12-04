@@ -3,7 +3,7 @@
 The class layout intentionally mirrors ``tblite.interface`` (``Structure``,
 ``Calculator``, ``Result``) so that the package feels familiar to users of
 ``tblite``/``xtb-python``, while also exposing the native ragged-batch model of
-the C API through :class:`BatchStructure`, :class:`BatchCalculator`, and
+the C API through :class:`BatchCalculator`, :class:`ArrayBatch`, and
 :class:`BatchResult`.
 
 Atomic units: positions are in bohr, energies in Hartree, forces in
@@ -22,7 +22,6 @@ Charge and spin semantics are implemented directly on top of the C ABI:
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
 import math
 import operator
@@ -40,9 +39,28 @@ from typing import (
 import numpy as np
 import numpy.typing as npt
 
-from . import _array as _array_adapter
-from . import _dlpack, batching, library
+from . import batching, library
+from ._array_batch import (
+    ArrayBatch,
+    ArrayBatchResult,
+    compute_arrays,
+)
+from ._array_batch import (
+    _compute_array_batch as _compute_array_batch,
+)
+from ._array_batch import (
+    _validate_array_devices_before_export as _validate_array_devices_before_export,
+)
 from ._batch_plan import BatchExecutionPlan, atom_bounded_batches
+from ._hessian import (
+    _compute_numerical_hessians,
+)
+from ._hessian import (
+    _hessian_displacement_chunks as _hessian_displacement_chunks,
+)
+from ._hessian import (
+    _validated_hessian_step as _validated_hessian_step,
+)
 from .exceptions import XTBloomNotSupportedError, XTBloomRuntimeError, XTBloomValueError
 
 if TYPE_CHECKING:
@@ -625,6 +643,51 @@ def _destroy_native_context(
     library_instance.xtbloom_context_destroy(handle)
 
 
+class _CachedPlanSlot:
+    """Lazy fixed-topology :class:`library.Plan` owner bound to a :class:`Context`.
+
+    Routing high-level ``Calculator`` and single-chunk ``BatchCalculator`` calls
+    through this wrapper avoids re-creating/re-validating topology on steady-state
+    geometry updates while still dispatching through :func:`library.compute_checked`
+    so per-call ``ComputeOptions`` hooks continue to observe ``scc_start_mode``.
+    """
+
+    def __init__(self, context: Context, key: tuple[object, ...]) -> None:
+        self.context = context
+        self.key = key
+        self.plan: library.Plan | None = None
+        self._unsupported = False
+
+    def close(self) -> None:
+        if self.plan is not None:
+            self.plan.destroy()
+            self.plan = None
+
+    def _execute_checked(
+        self,
+        batch: library.Batch,
+        options: library.ComputeOptions,
+        result: library.BatchResult,
+    ) -> None:
+        context_handle = self.context._create()
+        if self._unsupported:
+            library.compute_checked(context_handle, batch, options, result)
+            return
+        if self.plan is None:
+            try:
+                self.plan = self.context.create_plan(batch, options)
+            except XTBloomRuntimeError as error:
+                if error.status in (
+                    library.STATUS_NOT_SUPPORTED,
+                    library.STATUS_NOT_IMPLEMENTED,
+                ):
+                    self._unsupported = True
+                    library.compute_checked(context_handle, batch, options, result)
+                    return
+                raise
+        self.plan.compute(batch, options, result)
+
+
 class Context:
     """Ownership wrapper around a ``xtbloom_context_t``.
 
@@ -671,6 +734,7 @@ class Context:
         self._backend: int | None = None
         self._finalizer: weakref.finalize | None = None
         self._plans: weakref.WeakSet[library.Plan] = weakref.WeakSet()
+        self._cached_plan_slot: _CachedPlanSlot | None = None
         # Tracks whether the native context holds a whole-batch converged
         # checkpoint that a later strict WARM request on the same context may
         # consume. Mirrors the native readiness gate: set only when every
@@ -742,6 +806,9 @@ class Context:
 
     def close(self) -> None:
         """Release the native context and its persistent resources."""
+        if self._cached_plan_slot is not None:
+            self._cached_plan_slot.close()
+            self._cached_plan_slot = None
         if self._handle is not None:
             for plan in list(self._plans):
                 plan.destroy()
@@ -752,6 +819,23 @@ class Context:
             self._finalizer = None
             # A new native context created later starts without a checkpoint.
             self._warm_ready = False
+
+    def _select_cached_plan_slot(
+        self, key: tuple[object, ...], *, preserve_existing_for_warm: bool
+    ) -> _CachedPlanSlot:
+        slot = self._cached_plan_slot
+        if slot is not None and slot.key == key:
+            return slot
+        if preserve_existing_for_warm and slot is not None and slot.plan is not None:
+            return slot
+        return self._reset_cached_plan_slot(key)
+
+    def _reset_cached_plan_slot(self, key: tuple[object, ...]) -> _CachedPlanSlot:
+        if self._cached_plan_slot is not None:
+            self._cached_plan_slot.close()
+        slot = _CachedPlanSlot(self, key)
+        self._cached_plan_slot = slot
+        return slot
 
     def create_plan(
         self, batch: library.Batch, options: library.ComputeOptions
@@ -807,7 +891,7 @@ class _ComputedBatch:
 
 def _pack_charge_responses(
     structures: Sequence[Structure],
-) -> tuple[list[int], list[float], list[float]] | None:
+) -> tuple[list[int], np.ndarray, np.ndarray] | None:
     """Pack optional per-system response operators without penalizing common batches.
 
     Most callers do not provide periodic charge-response operators. Detect
@@ -821,27 +905,33 @@ def _pack_charge_responses(
         return None
 
     offsets = [0]
-    shifts: list[float] = []
-    matrices: list[float] = []
+    shift_parts: list[np.ndarray] = []
+    matrix_parts: list[np.ndarray] = []
     for structure, response in zip(structures, responses, strict=True):
         atom_count = len(structure)
         if response is None:
-            shifts.extend(0.0 for _ in range(atom_count))
-            matrices.extend(0.0 for _ in range(atom_count * atom_count))
+            shift_parts.append(np.zeros(atom_count, dtype=np.float64))
+            matrix_parts.append(np.zeros(atom_count * atom_count, dtype=np.float64))
         else:
             if response.shifts.size != atom_count:
                 raise XTBloomValueError(
                     "charge response shifts must match the atom count"
                 )
-            shifts.extend(float(value) for value in response.shifts)
-            matrices.extend(float(value) for value in response.matrix.ravel())
-        offsets.append(len(matrices))
+            shift_parts.append(np.asarray(response.shifts, dtype=np.float64).ravel())
+            matrix_parts.append(np.asarray(response.matrix, dtype=np.float64).ravel())
+        offsets.append(offsets[-1] + int(matrix_parts[-1].size))
+    shifts = (
+        np.concatenate(shift_parts) if shift_parts else np.empty(0, dtype=np.float64)
+    )
+    matrices = (
+        np.concatenate(matrix_parts) if matrix_parts else np.empty(0, dtype=np.float64)
+    )
     return offsets, shifts, matrices
 
 
 def _pack_periodic_descriptors(
     structures: Sequence[Structure],
-) -> tuple[list[float], list[int]] | None:
+) -> tuple[np.ndarray, np.ndarray] | None:
     """Pack one batch-wide native cell/periodicity descriptor pair.
 
     The ABI requires a descriptor for every system when any batch member is
@@ -852,17 +942,15 @@ def _pack_periodic_descriptors(
     """
     if not any(structure.pbc for structure in structures):
         return None
-    cells: list[float] = []
-    axes: list[int] = []
-    for structure in structures:
+    nsystems = len(structures)
+    cells = np.zeros((nsystems, 9), dtype=np.float64)
+    axes = np.full(nsystems, library.PERIODIC_AXES_NONE, dtype=np.int32)
+    for index, structure in enumerate(structures):
         if structure.pbc:
             assert structure.cell is not None
-            cells.extend(float(value) for value in structure.cell.ravel())
-            axes.append(structure.periodic_axes)
-        else:
-            cells.extend(0.0 for _ in range(9))
-            axes.append(library.PERIODIC_AXES_NONE)
-    return cells, axes
+            cells[index] = np.asarray(structure.cell, dtype=np.float64).ravel()
+            axes[index] = structure.periodic_axes
+    return cells.ravel(), axes
 
 
 # --- auto batch sizing --------------------------------------------------------
@@ -1132,227 +1220,6 @@ def _validated_auto_batch_size(
     return limit
 
 
-def _hessian_displacement_chunks(
-    context: Context,
-    structures: Sequence[Structure],
-    auto_batch_size: bool | int | None,
-) -> list[list[tuple[int, int]]]:
-    """Return lazy task chunks for one or more numerical Hessians.
-
-    Each task identifies ``(system_index, displacement_index)``. The atom-count
-    limit has the same meaning as :meth:`BatchCalculator.compute`, so the same
-    chunking policy applies whether the caller requests one Hessian or a true
-    batch of independent Hessians. Only task identifiers are retained here;
-    displaced :class:`Structure` objects are materialized immediately before
-    their native call.
-    """
-    auto_batch_size = _validated_auto_batch_size(auto_batch_size)
-    total_displaced_atoms = sum(6 * len(structure) ** 2 for structure in structures)
-    if auto_batch_size is None or auto_batch_size is False:
-        limit = total_displaced_atoms
-    elif auto_batch_size is True:
-        limit = _resolve_auto_batch_limit_for_total_atoms(
-            context, total_displaced_atoms
-        )
-    else:
-        limit = auto_batch_size
-
-    chunks: list[list[tuple[int, int]]] = []
-    current: list[tuple[int, int]] = []
-    current_atoms = 0
-    max_displacement_count = max(6 * len(structure) for structure in structures)
-    # Interleave by displacement so a homogeneous complete-Hessian batch sends
-    # the same coordinate/sign task from many independent systems together.
-    # This preserves ragged members by skipping coordinates they do not own.
-    for displacement_index in range(max_displacement_count):
-        for system_index, structure in enumerate(structures):
-            atom_count = len(structure)
-            if displacement_index >= 6 * atom_count:
-                continue
-            if current and current_atoms + atom_count > limit:
-                chunks.append(current)
-                current = []
-                current_atoms = 0
-            current.append((system_index, displacement_index))
-            current_atoms += atom_count
-    if current:
-        chunks.append(current)
-    return chunks
-
-
-def _validated_hessian_step(step: object) -> float:
-    """Return one finite positive Cartesian displacement in bohr."""
-    if isinstance(step, bool | np.bool_):
-        raise XTBloomValueError("Hessian step must be a finite positive number")
-    try:
-        displacement = float(typing.cast("SupportsFloat | SupportsIndex", step))
-    except (TypeError, ValueError, OverflowError):
-        raise XTBloomValueError(
-            "Hessian step must be a finite positive number"
-        ) from None
-    if not math.isfinite(displacement) or displacement <= 0.0:
-        raise XTBloomValueError("Hessian step must be a finite positive number")
-    return displacement
-
-
-def _compute_numerical_hessians(
-    structures: Sequence[Structure],
-    *,
-    owner_context: Context,
-    settings: _ComputeSettings,
-    step: object,
-    symmetrize: bool,
-    auto_batch_size: bool | int | None,
-) -> list[np.ndarray]:
-    """Evaluate independent fresh-SCC Cartesian Hessians for *structures*.
-
-    A separate temporary context owns all displacement work. This preserves the
-    caller's geometry and any warm checkpoint while allowing displacement tasks
-    from different Hessians to share native ragged force calls under one fixed
-    CPU-thread or CUDA-device budget.
-    """
-    displacement = _validated_hessian_step(step)
-    resolved_auto_batch_size = _validated_auto_batch_size(auto_batch_size)
-
-    resolved_backend = owner_context.backend
-    device_id = (
-        owner_context.device_id if resolved_backend == library.BACKEND_CUDA else None
-    )
-    references = [np.array(structure.positions, copy=True) for structure in structures]
-    hessians = [
-        np.zeros((reference.size, reference.size), dtype=np.float64)
-        for reference in references
-    ]
-
-    def make_displaced_structures(
-        tasks: Sequence[tuple[int, int]],
-    ) -> list[Structure]:
-        """Materialize only the displacement geometries for one native call."""
-        displaced = []
-        for system_index, displacement_index in tasks:
-            source = structures[system_index]
-            positions = references[system_index].copy().reshape(-1)
-            coordinate, direction_index = divmod(displacement_index, 2)
-            positions[coordinate] += (
-                displacement if direction_index == 0 else -displacement
-            )
-            displaced.append(
-                Structure(
-                    source.numbers,
-                    positions.reshape(references[system_index].shape),
-                    charge=source.charge,
-                    uhf=source.uhf,
-                    spin_channels=source.spin_channels,
-                    point_charges=source.point_charges,
-                    charge_response=source.charge_response,
-                    efield=source.efield,
-                )
-            )
-        return displaced
-
-    def publish_forces(
-        computed: _ComputedBatch,
-        tasks: Sequence[tuple[int, int]],
-    ) -> None:
-        """Validate one chunk and accumulate force rows into Hessian columns."""
-        axes = ("x", "y", "z")
-        failed = []
-        first_local: int | None = None
-        for local_index, (system_index, displacement_index) in enumerate(tasks):
-            status = int(computed.per_system_status[local_index])
-            converged = int(computed.scc_converged[local_index])
-            if status == library.STATUS_SUCCESS and converged == 1:
-                continue
-            if first_local is None:
-                first_local = local_index
-            coordinate = displacement_index // 2
-            atom, axis = divmod(coordinate, 3)
-            sign = "+" if displacement_index % 2 == 0 else "-"
-            failed.append(
-                f"system {system_index}, atom {atom}, axis {axes[axis]}, "
-                f"displacement {sign}step: {library.status_string(status)}, "
-                f"scc_converged={converged}, "
-                f"iterations={int(computed.scc_iterations[local_index])}"
-            )
-        if first_local is not None:
-            raise XTBloomRuntimeError(
-                "xTBloom Hessian displacement calculations failed: "
-                + "; ".join(failed),
-                int(computed.per_system_status[first_local]),
-            )
-
-        scale = 1.0 / (2.0 * displacement)
-        for local_index, (system_index, displacement_index) in enumerate(tasks):
-            begin = int(computed.atom_offsets[local_index])
-            end = int(computed.atom_offsets[local_index + 1])
-            force_row = computed.forces[begin:end].reshape(-1)
-            coordinate, direction_index = divmod(displacement_index, 2)
-            # H[:, j] = (F(R-h e_j) - F(R+h e_j)) / (2h).
-            sign = -scale if direction_index == 0 else scale
-            hessians[system_index][:, coordinate] += sign * force_row
-
-    with Context(
-        resolved_backend,
-        device_id=device_id,
-        cpu_threads=owner_context._cpu_threads,
-    ) as context:
-        chunks = _hessian_displacement_chunks(
-            context, structures, resolved_auto_batch_size
-        )
-
-        def run_chunk(tasks: Sequence[tuple[int, int]]) -> None:
-            """Evaluate one task chunk, bisecting automatic allocation failures."""
-            displaced = make_displaced_structures(tasks)
-            try:
-                flags = library.COMPUTE_FORCES
-                if any(structure.point_charges is not None for structure in displaced):
-                    # Point-charge forces are an auxiliary output required by
-                    # the native embedded-force plan, not a Hessian coordinate.
-                    flags |= library.COMPUTE_POINT_CHARGE_FORCES
-                computed = _compute_batch(
-                    context,
-                    displaced,
-                    model=settings.model,
-                    max_scc_iterations=settings.max_scc_iterations,
-                    charge_tolerance=settings.charge_tolerance,
-                    energy_tolerance=settings.energy_tolerance,
-                    electronic_temperature=settings.electronic_temperature,
-                    scc_mixer=settings.scc_mixer,
-                    scc_mixer_history=settings.scc_mixer_history,
-                    scc_mixer_damping=settings.scc_mixer_damping,
-                    determinism=settings.determinism,
-                    flags=flags,
-                    warm_start=False,
-                )
-            except XTBloomRuntimeError as error:
-                if (
-                    resolved_auto_batch_size is not True
-                    or error.status != library.STATUS_ALLOCATION_FAILED
-                    or len(tasks) == 1
-                ):
-                    raise
-            else:
-                publish_forces(computed, tasks)
-                return
-
-            # Leave the exception handler and release the failed displaced
-            # structures before recursively rebuilding smaller halves.
-            del displaced
-            midpoint = len(tasks) // 2
-            run_chunk(tasks[:midpoint])
-            run_chunk(tasks[midpoint:])
-
-        for chunk in chunks:
-            run_chunk(chunk)
-
-    results = [np.ascontiguousarray(hessian) for hessian in hessians]
-    if symmetrize:
-        results = [
-            np.ascontiguousarray(0.5 * (hessian + hessian.T)) for hessian in results
-        ]
-    return results
-
-
 def _compute_batch(
     context: Context,
     structures: Sequence[Structure],
@@ -1368,8 +1235,9 @@ def _compute_batch(
     determinism: int,
     flags: int,
     warm_start: bool = False,
+    allow_plan_cache: bool = False,
 ) -> _ComputedBatch:
-    """Populate descriptors and run one synchronous ``xtbloom_compute`` call.
+    """Populate descriptors and run one synchronous batch or fixed-plan compute.
 
     ``warm_start`` seeds SCC from the previous fully converged compatible
     electronic state retained on ``context`` (native ABI-v2 ``SCC_START_WARM``).
@@ -1379,36 +1247,47 @@ def _compute_batch(
     """
     context._create()
 
-    # --- assemble the ragged inputs -------------------------------------------
-    atom_offsets = [0]
-    atomic_numbers: list[int] = []
-    positions: list[float] = []
-    molecular_charges: list[float] = []
-    unpaired_electrons: list[int] = []
-    spin_channels: list[int] = []
-    point_offsets = [0]
-    point_positions: list[float] = []
-    point_values: list[float] = []
-    point_gammas: list[float] = []
+    # --- assemble the ragged inputs (vectorized NumPy concatenation) ----------
+    nsystems = len(structures)
+    atom_offsets_arr = np.empty(nsystems + 1, dtype=np.int64)
+    atom_offsets_arr[0] = 0
+    molecular_charges_arr = np.empty(nsystems, dtype=np.float64)
+    unpaired_electrons_arr = np.empty(nsystems, dtype=np.int32)
+    spin_channels_arr = np.empty(nsystems, dtype=np.int32)
+    number_parts: list[np.ndarray] = []
+    position_parts: list[np.ndarray] = []
+    point_offsets_list = [0]
+    point_position_parts: list[np.ndarray] = []
+    point_value_parts: list[np.ndarray] = []
+    point_gamma_parts: list[np.ndarray] = []
     packed_responses = _pack_charge_responses(structures)
     packed_periodic = _pack_periodic_descriptors(structures)
     keepalive: list = []
-    field_payload: list[int] = []
-    field_descriptors: list[object] = []
+    field_payload = bytearray()
+    field_descriptors: list[library.Interaction] = []
 
-    for structure in structures:
-        atomic_numbers.extend(int(number) for number in structure.numbers)
-        positions.extend(float(value) for value in structure.positions.ravel())
-        molecular_charges.append(structure.charge)
-        unpaired_electrons.append(structure.uhf)
-        spin_channels.append(structure.spin_channels)
+    running_atoms = 0
+    running_points = 0
+    for system_index, structure in enumerate(structures):
+        numbers_i = np.asarray(structure.numbers, dtype=np.int32)
+        number_parts.append(numbers_i)
+        position_parts.append(np.asarray(structure.positions, dtype=np.float64).ravel())
+        running_atoms += int(numbers_i.size)
+        atom_offsets_arr[system_index + 1] = running_atoms
+        molecular_charges_arr[system_index] = structure.charge
+        unpaired_electrons_arr[system_index] = structure.uhf
+        spin_channels_arr[system_index] = structure.spin_channels
         if structure.point_charges is not None:
             points = structure.point_charges
-            point_positions.extend(float(value) for value in points.positions.ravel())
-            point_values.extend(float(value) for value in points.charges)
-            point_gammas.extend(float(value) for value in points.gammas)
+            values_i = np.asarray(points.charges, dtype=np.float64)
+            point_position_parts.append(
+                np.asarray(points.positions, dtype=np.float64).ravel()
+            )
+            point_value_parts.append(values_i)
+            point_gamma_parts.append(np.asarray(points.gammas, dtype=np.float64))
+            running_points += int(values_i.size)
+        point_offsets_list.append(running_points)
         if structure.efield is not None:
-            system_index = len(molecular_charges) - 1
             descriptor = library.Interaction()
             descriptor.type = library.INTERACTION_ELECTRIC_FIELD
             descriptor.flags = 0
@@ -1416,14 +1295,28 @@ def _compute_batch(
             descriptor.payload_offset = len(field_payload)
             descriptor.payload_size = 32
             field_descriptors.append(descriptor)
-            field_payload.extend(struct.pack("<i", 1))  # block_version
-            field_payload.extend(struct.pack("<i", 0))  # reserved
-            field_payload.extend(struct.pack("<3d", *structure.efield))
-        atom_offsets.append(len(atomic_numbers))
-        point_offsets.append(len(point_values))
+            field_payload.extend(struct.pack("<ii3d", 1, 0, *structure.efield))
 
-    total_atoms = len(atomic_numbers)
-    total_points = len(point_values)
+    total_atoms = running_atoms
+    total_points = running_points
+    atomic_numbers_arr = (
+        np.concatenate(number_parts)
+        if len(number_parts) > 1
+        else (
+            np.ascontiguousarray(number_parts[0])
+            if number_parts
+            else np.empty(0, dtype=np.int32)
+        )
+    )
+    positions_arr = (
+        np.concatenate(position_parts)
+        if len(position_parts) > 1
+        else (
+            np.ascontiguousarray(position_parts[0])
+            if position_parts
+            else np.empty(0, dtype=np.float64)
+        )
+    )
 
     # --- bind descriptors ------------------------------------------------------
     library_instance = library.load_library()
@@ -1432,26 +1325,26 @@ def _compute_batch(
         "xtbloom_batch_init",
         library_instance.xtbloom_batch_init(ctypes.byref(batch), ctypes.sizeof(batch)),
     )
-    batch.batch_size = len(structures)
+    batch.batch_size = nsystems
     batch.total_atoms = total_atoms
     batch.total_point_charges = total_points
     batch.total_charge_response_elements = (
-        len(packed_responses[2]) if packed_responses is not None else 0
+        int(packed_responses[2].size) if packed_responses is not None else 0
     )
 
-    def bind(
+    def bind_array(
         descriptor_name: str,
-        values: Sequence[int | float],
+        values: np.ndarray | Sequence[int | float],
         dtype: npt.DTypeLike,
-    ) -> None:
-        if not values:
+    ) -> np.ndarray:
+        owner = np.ascontiguousarray(values, dtype=dtype)
+        if owner.size == 0:
             setattr(
                 batch,
                 descriptor_name,
                 library.ConstBuffer(None, 0, library.MEMORY_HOST, 0),
             )
-            return
-        owner = np.ascontiguousarray(np.asarray(values, dtype=dtype))
+            return owner
         keepalive.append(owner)
         setattr(
             batch,
@@ -1463,27 +1356,48 @@ def _compute_batch(
                 0,
             ),
         )
+        return owner
 
-    bind("atom_offsets", atom_offsets, np.int64)
-    bind("atomic_numbers", atomic_numbers, np.int32)
-    bind("positions", positions, np.float64)
-    bind("molecular_charges", molecular_charges, np.float64)
-    bind("unpaired_electrons", unpaired_electrons, np.int32)
-    bind("spin_channels", spin_channels, np.int32)
+    bind_array("atom_offsets", atom_offsets_arr, np.int64)
+    bind_array("atomic_numbers", atomic_numbers_arr, np.int32)
+    bind_array("positions", positions_arr, np.float64)
+    bind_array("molecular_charges", molecular_charges_arr, np.float64)
+    bind_array("unpaired_electrons", unpaired_electrons_arr, np.int32)
+    bind_array("spin_channels", spin_channels_arr, np.int32)
+
+    point_offsets_arr: np.ndarray | None = None
+    point_gammas_bytes = b""
     if total_points:
-        bind("point_charge_offsets", point_offsets, np.int64)
-        bind("point_charge_positions", point_positions, np.float64)
-        bind("point_charge_values", point_values, np.float64)
-        bind("point_charge_gammas", point_gammas, np.float64)
+        point_offsets_arr = bind_array(
+            "point_charge_offsets", point_offsets_list, np.int64
+        )
+        bind_array(
+            "point_charge_positions", np.concatenate(point_position_parts), np.float64
+        )
+        bind_array("point_charge_values", np.concatenate(point_value_parts), np.float64)
+        point_gammas_arr = bind_array(
+            "point_charge_gammas", np.concatenate(point_gamma_parts), np.float64
+        )
+        point_gammas_bytes = point_gammas_arr.tobytes()
+
+    response_offsets_bytes = b""
     if packed_responses is not None:
         response_offsets, response_shifts, response_matrix = packed_responses
-        bind("atomic_potential_shifts", response_shifts, np.float64)
-        bind("charge_response_offsets", response_offsets, np.int64)
-        bind("charge_response_matrix", response_matrix, np.float64)
+        bind_array("atomic_potential_shifts", response_shifts, np.float64)
+        response_offsets_arr = bind_array(
+            "charge_response_offsets", response_offsets, np.int64
+        )
+        bind_array("charge_response_matrix", response_matrix, np.float64)
+        response_offsets_bytes = response_offsets_arr.tobytes()
+
+    periodic_key: tuple[bytes, bytes] | None = None
     if packed_periodic is not None:
         cell_matrices, periodic_axes = packed_periodic
-        bind("cell_matrices", cell_matrices, np.float64)
-        bind("periodic_axes", periodic_axes, np.int32)
+        cell_arr = bind_array("cell_matrices", cell_matrices, np.float64)
+        axes_arr = bind_array("periodic_axes", periodic_axes, np.int32)
+        periodic_key = (cell_arr.tobytes(), axes_arr.tobytes())
+
+    interaction_key: tuple[bytes, bytes] | None = None
     if field_descriptors:
         batch.total_interactions = len(field_descriptors)
         descriptor_owner = (library.Interaction * len(field_descriptors))(
@@ -1496,7 +1410,8 @@ def _compute_batch(
             library.MEMORY_HOST,
             0,
         )
-        payload_owner = np.frombuffer(bytes(field_payload), dtype=np.uint8)
+        payload_bytes = bytes(field_payload)
+        payload_owner = np.frombuffer(payload_bytes, dtype=np.uint8)
         keepalive.append(payload_owner)
         batch.interaction_payload = library.ConstBuffer(
             ctypes.cast(payload_owner.ctypes.data, ctypes.c_void_p),
@@ -1504,6 +1419,7 @@ def _compute_batch(
             library.MEMORY_HOST,
             0,
         )
+        interaction_key = (bytes(descriptor_owner), payload_bytes)
 
     # --- compute options -------------------------------------------------------
     options = library.ComputeOptions()
@@ -1513,11 +1429,6 @@ def _compute_batch(
             ctypes.byref(options), ctypes.sizeof(options)
         ),
     )
-    # High-level calculators default to reproducible independent SCC solves;
-    # automatic warm start is opt-in. When enabled and the native context holds
-    # a fully converged compatible checkpoint, request SCC_START_WARM so the
-    # previous converged electronic state seeds the new SCC run (geometry is
-    # not part of the native identity, which is why this is ideal for dynamics).
     options.scc_start_mode = (
         library.SCC_START_WARM
         if warm_start and context._warm_ready
@@ -1552,7 +1463,6 @@ def _compute_batch(
         ),
     )
 
-    nsystems = len(structures)
     energies = np.empty(nsystems, dtype=np.float64)
     forces = np.empty((total_atoms, 3), dtype=np.float64)
     charges = np.empty(total_atoms, dtype=np.float64)
@@ -1615,28 +1525,60 @@ def _compute_batch(
     bind_output("scc_converged", scc_converged, True)
     bind_output("per_system_status", per_system_status, True)
 
+    plan_key: tuple[object, ...] | None = None
+    execution_target: ctypes.c_void_p | _CachedPlanSlot
+    if allow_plan_cache:
+        plan_key = (
+            int(options.model),
+            int(options.flags),
+            int(options.max_scc_iterations),
+            float(options.charge_tolerance),
+            float(options.energy_tolerance),
+            float(options.electronic_temperature),
+            int(options.scc_mixer),
+            int(options.scc_mixer_history),
+            float(options.scc_mixer_damping),
+            int(options.determinism),
+            atom_offsets_arr.tobytes(),
+            atomic_numbers_arr.tobytes(),
+            molecular_charges_arr.tobytes(),
+            unpaired_electrons_arr.tobytes(),
+            spin_channels_arr.tobytes(),
+            point_offsets_arr.tobytes() if point_offsets_arr is not None else b"",
+            point_gammas_bytes,
+            response_offsets_bytes,
+            periodic_key,
+            interaction_key,
+        )
+        execution_target = context._select_cached_plan_slot(
+            plan_key,
+            preserve_existing_for_warm=(
+                options.scc_start_mode == library.SCC_START_WARM
+            ),
+        )
+    else:
+        execution_target = context._create()
+
     try:
-        library.compute_checked(context._create(), batch, options, result)
+        library.compute_checked(execution_target, batch, options, result)
     except XTBloomRuntimeError as error:
-        # A strict WARM request with no compatible fully converged predecessor
-        # is rejected by the native gate before any caller output is modified
-        # and without side effects, so one independent FRESH retry is safe.
-        # This keeps automatic warm start transparent when the identity changed
-        # (e.g. charge, spin, tolerances, topology) or the previous call did
-        # not fully converge.
         if (
             options.scc_start_mode != library.SCC_START_WARM
             or error.status != library.STATUS_INVALID_ARGUMENT
         ):
             raise
         options.scc_start_mode = library.SCC_START_FRESH
-        library.compute_checked(context._create(), batch, options, result)
+        if plan_key is not None:
+            execution_target = context._reset_cached_plan_slot(plan_key)
+        else:
+            execution_target = context._create()
+        library.compute_checked(execution_target, batch, options, result)
 
     # Mirror the native whole-batch readiness gate: only a call in which every
     # system fully converged leaves a consumable warm checkpoint on the context.
-    context._warm_ready = all(
-        int(status) == library.STATUS_SUCCESS and int(converged) == 1
-        for status, converged in zip(per_system_status, scc_converged, strict=True)
+    context._warm_ready = bool(
+        np.all(per_system_status == library.STATUS_SUCCESS)
+        and np.all(scc_converged == 1)
     )
 
     return _ComputedBatch(
@@ -1650,10 +1592,8 @@ def _compute_batch(
         scc_converged=scc_converged,
         per_system_status=per_system_status,
         result_flags=int(result.flags),
-        atom_offsets=np.asarray(atom_offsets, dtype=np.int64),
-        point_offsets=np.asarray(point_offsets, dtype=np.int64)
-        if total_points
-        else None,
+        atom_offsets=atom_offsets_arr,
+        point_offsets=point_offsets_arr,
         keepalive=keepalive,
     )
 
@@ -2214,6 +2154,9 @@ class Calculator(Structure):
             flags |= library.COMPUTE_DIPOLE_MOMENTS
         if compute_strain:
             flags |= library.COMPUTE_STRAIN_DERIVATIVES
+        computed_kwargs: dict[str, bool] = {}
+        if _compute_batch is _DEFAULT_COMPUTE_BATCH:
+            computed_kwargs["allow_plan_cache"] = True
         computed = _compute_batch(
             self._context,
             [self],
@@ -2228,6 +2171,7 @@ class Calculator(Structure):
             determinism=self._settings.determinism,
             flags=flags,
             warm_start=self._warm_start,
+            **computed_kwargs,
         )
         _raise_on_failure(computed)
         return Result(computed, index=0)
@@ -2294,6 +2238,7 @@ class Calculator(Structure):
             step=step,
             symmetrize=symmetrize,
             auto_batch_size=auto_batch_size,
+            compute_batch_fn=_compute_batch,
         )[0]
 
     def close(self) -> None:
@@ -2536,6 +2481,11 @@ class BatchCalculator:
         if compute_strain:
             base_flags |= library.COMPUTE_STRAIN_DERIVATIVES
 
+        use_plan_cache = len(planned_batches) == 1 and auto_batch_size in (
+            None,
+            False,
+        )
+
         def run_once(structures: Sequence[Structure]) -> _ComputedBatch:
             # Output descriptors are batch-local. In particular, requesting a
             # point-charge output for a zero-point chunk is inconsistent with
@@ -2544,6 +2494,9 @@ class BatchCalculator:
             flags = base_flags
             if any(structure.point_charges is not None for structure in structures):
                 flags |= library.COMPUTE_POINT_CHARGE_FORCES
+            extra_kwargs: dict[str, bool] = {}
+            if use_plan_cache and _compute_batch is _DEFAULT_COMPUTE_BATCH:
+                extra_kwargs["allow_plan_cache"] = True
             return _compute_batch(
                 self._context,
                 structures,
@@ -2558,6 +2511,7 @@ class BatchCalculator:
                 determinism=self._settings.determinism,
                 flags=flags,
                 warm_start=self._warm_start,
+                **extra_kwargs,
             )
 
         actual_batches: list[tuple[int, ...]] = []
@@ -2657,6 +2611,7 @@ class BatchCalculator:
             step=step,
             symmetrize=symmetrize,
             auto_batch_size=auto_batch_size,
+            compute_batch_fn=_compute_batch,
         )
 
     def close(self) -> None:
@@ -2677,1232 +2632,7 @@ class BatchCalculator:
         self.close()
 
 
-# --- packed Array API / DLPack batch execution --------------------------------
-
-
-def _probe_shape(array: object) -> tuple[int, ...]:
-    """Read the logical shape from an eager Array API array.
-
-    Only the metadata is touched; nothing is evaluated or copied.  The shape
-    is used to derive the ragged-batch extents so the full request can be
-    validated before any DLPack capsule is consumed.
-    """
-    if _array_adapter.is_lazy(array):
-        raise XTBloomNotSupportedError(
-            f"{_array_adapter.backend_name(array)} tracer/lazy objects cannot be "
-            "used with xTBloom; pass a concrete eager array"
-        )
-    shape = getattr(array, "shape", None)
-    if shape is None:
-        raise XTBloomValueError(
-            f"{_array_adapter.backend_name(array)} does not expose .shape; "
-            "xTBloom requires eager Array API arrays"
-        )
-    return tuple(int(value) for value in shape)
-
-
-# Optional descriptor groups that must be supplied all-or-nothing, matching the
-# C ABI's single batch-wide descriptor sets.
-_POINT_CHARGE_FIELDS = (
-    "point_charge_offsets",
-    "point_charge_positions",
-    "point_charge_values",
-    "point_charge_gammas",
-)
-_CHARGE_RESPONSE_FIELDS = (
-    "atomic_potential_shifts",
-    "charge_response_offsets",
-    "charge_response_matrix",
-)
-_PERIODIC_FIELDS = ("cell_matrices", "periodic_axes")
-_PERIODIC_INPUT_DTYPES = {
-    "cell_matrices": np.dtype(np.float64),
-    "periodic_axes": np.dtype(np.int32),
-}
-_EXPECTED_OUTPUT_DTYPES = {
-    **_dlpack.EXPECTED_OUTPUT_DTYPES,
-    "strain_derivatives": np.dtype(np.float64),
-}
-
-
-class ArrayBatch:
-    """Packed GFN1/GFN2 ragged-batch inference over Array API/DLPack arrays.
-
-    ``method`` accepts the same model names and aliases as :class:`Calculator`
-    and :class:`BatchCalculator`. GFN2-xTB remains the default for backward
-    compatibility, and the selected public model tag is passed unchanged to
-    the native compute request.
-
-    This is the zero-copy entry point of the Python interface: every
-    positional descriptor takes a dense, single-device array implementing the
-    Array API ``__dlpack__``/``__dlpack_device__`` producer protocols (NumPy,
-    CuPy, JAX eager arrays, and PyTorch tensors).  xTBloom never imports those
-    libraries; the caller's arrays are consumed through DLPack and their
-    buffers are bound directly to the C ABI descriptors:
-
-    * Host (CPU) arrays become ``XTBLOOM_MEMORY_HOST`` descriptors.
-    * CUDA device arrays become ``XTBLOOM_MEMORY_CUDA_DEVICE`` descriptors and
-      are executed by the CUDA backend without a host round trip.
-
-    ``copy=False`` (the default) requires exact dtype, shape, and compact
-    C-contiguous layout; anything else raises instead of silently copying.
-    Set ``copy=True`` to ask the producer for a contiguous copy.  CUDA-managed
-    memory, ROCm, and other device kinds are rejected with a precise error.
-    Lazy/tracer objects (``jit``/``grad``/``vmap`` inputs, ``torch.compile``
-    graphs) are rejected with a precise error.  :mod:`xtbloom.torch` is the
-    only autograd entry point: it consumes eager tensors through this same
-    DLPack path and deliberately supports only the positions gradient
-    (``dE/dR = -F``).
-
-    The existing :class:`Structure`/:class:`Calculator` host-numpy path is
-    unchanged and remains the compatibility default.
-
-    Parameters
-    ----------
-    atom_offsets : (nsystems + 1,) int64
-        Ragged atom offsets; ``offsets[-1]`` is the total atom count.
-    atomic_numbers : (natoms,) int32
-        Concatenated atomic numbers.
-    positions : (natoms, 3) float64
-        Concatenated Cartesian positions in bohr.
-    molecular_charges : (nsystems,) float64
-        Total molecular charge of each system.
-    unpaired_electrons : (nsystems,) int32
-        Number of unpaired electrons of each system.
-    spin_channels : (nsystems,) int32, optional
-        Orbital channels (0 automatic / 1 restricted / 2 unrestricted).
-        Automatic mode selects one channel when ``unpaired_electrons`` is zero
-        and two otherwise; omitting this argument uses automatic mode.
-    point_charge_offsets, point_charge_positions, point_charge_values,
-    point_charge_gammas : optional
-        External point-charge group; must be supplied together.  Offsets are
-        ``(nsystems + 1,)`` int64, positions ``(npoints, 3)`` float64, values
-        and gammas ``(npoints,)`` float64.
-    atomic_potential_shifts, charge_response_offsets, charge_response_matrix : optional
-        Periodic charge-response ``b + A q`` group; must be supplied together.
-        Shifts are ``(natoms,)`` float64, offsets ``(nsystems + 1,)`` int64,
-        and the matrix packs all per-system ``A`` blocks row-major.
-    cell_matrices, periodic_axes : optional
-        Native-cell group; must be supplied together.  ``cell_matrices`` is a
-        contiguous ``(nsystems, 3, 3)`` or ``(nsystems, 9)`` float64 array of
-        row-major direct cells in bohr.  ``periodic_axes`` is an int32 array of
-        length ``nsystems`` containing ``PERIODIC_AXES_NONE`` or
-        ``PERIODIC_AXES_XYZ``.  Partial masks remain unsupported.
-    method : str
-        GFN model name: ``"GFN1-xTB"``/``"GFN1"`` or
-        ``"GFN2-xTB"``/``"GFN2"``. Defaults to ``"GFN2-xTB"``.
-    copy : bool
-        Allow a producer-side copy to pack a non-contiguous input. Dtypes must
-        still match the C ABI exactly.
-    backend, device_id, cpu_threads : optional
-        Same context selection as :class:`Calculator`.
-    stream : int, optional
-        Raw ``CUstream`` handle the native context should use.  ``None`` uses
-        the CUDA legacy default stream; CUDA producers receive DLPack stream
-        value ``1`` in that case and the raw handle otherwise.
-    """
-
-    def __init__(
-        self,
-        atom_offsets: object,
-        atomic_numbers: object,
-        positions: object,
-        molecular_charges: object,
-        unpaired_electrons: object,
-        spin_channels: object | None = None,
-        point_charge_offsets: object | None = None,
-        point_charge_positions: object | None = None,
-        point_charge_values: object | None = None,
-        point_charge_gammas: object | None = None,
-        atomic_potential_shifts: object | None = None,
-        charge_response_offsets: object | None = None,
-        charge_response_matrix: object | None = None,
-        cell_matrices: object | None = None,
-        periodic_axes: object | None = None,
-        *,
-        method: str = "GFN2-xTB",
-        copy: bool = False,
-        backend: str | int = "auto",
-        device_id: int | None = None,
-        cpu_threads: int = 1,
-        stream: int | None = None,
-    ) -> None:
-        if not (
-            all(
-                hasattr(array, "__dlpack__") and hasattr(array, "__dlpack_device__")
-                for array in (
-                    atom_offsets,
-                    atomic_numbers,
-                    positions,
-                    molecular_charges,
-                    unpaired_electrons,
-                )
-            )
-        ):
-            raise XTBloomValueError(
-                "ArrayBatch requires arrays implementing the DLPack producer "
-                "protocol (__dlpack__ and __dlpack_device__)"
-            )
-        _require_all_or_none("point charge", _POINT_CHARGE_FIELDS, locals())
-        _require_all_or_none("charge response", _CHARGE_RESPONSE_FIELDS, locals())
-        _require_all_or_none("periodic", _PERIODIC_FIELDS, locals())
-        self._model = _resolve_method(method)
-        self._method = method
-        self._arrays: dict[str, object | None] = {
-            "atom_offsets": atom_offsets,
-            "atomic_numbers": atomic_numbers,
-            "positions": positions,
-            "molecular_charges": molecular_charges,
-            "unpaired_electrons": unpaired_electrons,
-            "spin_channels": spin_channels,
-            "point_charge_offsets": point_charge_offsets,
-            "point_charge_positions": point_charge_positions,
-            "point_charge_values": point_charge_values,
-            "point_charge_gammas": point_charge_gammas,
-            "atomic_potential_shifts": atomic_potential_shifts,
-            "charge_response_offsets": charge_response_offsets,
-            "charge_response_matrix": charge_response_matrix,
-            "cell_matrices": cell_matrices,
-            "periodic_axes": periodic_axes,
-        }
-        self._copy = bool(copy)
-        self._context = Context(
-            _backend_for_model(self._model, backend, device_id),
-            device_id,
-            cpu_threads,
-            stream,
-        )
-
-    @property
-    def backend(self) -> int:
-        """The resolved execution backend of this batch."""
-        return self._context.backend
-
-    @property
-    def context(self) -> Context:
-        """The native context this batch computes with."""
-        return self._context
-
-    @property
-    def method(self) -> str:
-        """Return the configured GFN method name."""
-        return self._method
-
-    def compute(
-        self,
-        *,
-        max_scc_iterations: int = 250,
-        charge_tolerance: float = 1.0e-6,
-        energy_tolerance: float = 1.0e-8,
-        electronic_temperature: float = 300.0,
-        scc_mixer: str | int = "modified_broyden",
-        scc_mixer_history: int = library.DEFAULT_SCC_MIXER_HISTORY,
-        scc_mixer_damping: float = library.DEFAULT_SCC_MIXER_DAMPING,
-        determinism: str | int = "default",
-        compute_energy: bool = True,
-        compute_forces: bool = True,
-        compute_charges: bool = True,
-        compute_point_charge_forces: bool | None = None,
-        compute_strain: bool = False,
-        out: object | None = None,
-        result_memory: str = "host",
-    ) -> ArrayBatchResult:
-        """Run one synchronous inference and return an :class:`ArrayBatchResult`.
-
-        Per-system SCC/eigensolver failures are data-level results, exactly as
-        in :meth:`BatchCalculator.compute`: peers stay independent and a
-        failed system's floating-point slices are NaNs.
-
-        ``out`` may map output names to writable, correctly-typed arrays of
-        any supported backend (NumPy, CuPy, or PyTorch); xTBloom writes
-        directly into them instead of allocating host results.  JAX arrays are
-        never mutated and are rejected as mutable outputs.  Names:
-        ``energies``, ``forces``, ``charges`` (alias ``atomic_charges``),
-        ``point_charge_forces``, ``scc_iterations``, ``scc_converged``, and
-        ``per_system_status``.
-
-        ``result_memory`` selects how outputs without an ``out=`` buffer are
-        allocated.  ``"host"`` (the default) keeps the historical behavior:
-        fresh host NumPy arrays.  ``"cuda"`` requires the resolved CUDA
-        backend and allocates an xTBloom-owned device arena on the context
-        device; every xTBloom-owned output is then returned as a
-        :class:`xtbloom._dlpack.DLPackResultBuffer` producer that
-        ``torch.from_dlpack``/``cupy.from_dlpack``/``jax.dlpack.from_dlpack``
-        can import without a host copy.  Caller-supplied ``out=`` buffers
-        always take precedence, so mixed caller-owned and xTBloom-owned outputs
-        are allowed.  Device-resident ``per_system_status``/``scc_converged``
-        make :meth:`ArrayBatchResult.failed_indices` unavailable with a
-        precise error (keep those diagnostics on the host when you need them).
-
-        ``compute_strain=True`` requests the nine row-major native periodic
-        strain derivatives.  CPU GFN2 computes this path directly; CUDA GFN2
-        uses the validated host bridge.  Every supplied periodic mask must be
-        ``XYZ``.
-        """
-        self._context._create()
-        return _compute_array_batch(
-            self,
-            max_scc_iterations=max_scc_iterations,
-            charge_tolerance=charge_tolerance,
-            energy_tolerance=energy_tolerance,
-            electronic_temperature=electronic_temperature,
-            scc_mixer=scc_mixer,
-            scc_mixer_history=scc_mixer_history,
-            scc_mixer_damping=scc_mixer_damping,
-            determinism=determinism,
-            compute_energy=compute_energy,
-            compute_forces=compute_forces,
-            compute_charges=compute_charges,
-            compute_point_charge_forces=compute_point_charge_forces,
-            compute_strain=compute_strain,
-            out=out,
-            result_memory=result_memory,
-        )
-
-    def close(self) -> None:
-        """Release this batch's native context."""
-        self._context.close()
-
-    def __enter__(self) -> ArrayBatch:  # noqa: PYI034 - Python 3.10 lacks typing.Self
-        """Return this batch for use in a ``with`` block."""
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        """Release native resources when leaving a ``with`` block."""
-        self.close()
-
-
-# --- packed Array API / DLPack execution helpers ------------------------------
-
-
-def _require_all_or_none(
-    group_name: str, fields: Sequence[str], namespace: dict[str, object]
-) -> None:
-    """Require every field of an optional descriptor group or none of them."""
-    provided = [field for field in fields if namespace.get(field) is not None]
-    if provided and len(provided) != len(fields):
-        missing = [field for field in fields if field not in provided]
-        raise XTBloomValueError(
-            f"{group_name} descriptors must be supplied together; missing "
-            + ", ".join(missing)
-        )
-
-
-def _array_shape(array: object) -> tuple[int, ...]:
-    """Return the validated logical shape of one eager Array API array."""
-    return _probe_shape(array)
-
-
-def _validate_array_devices_before_export(
-    arrays: Sequence[object], context: Context
-) -> None:
-    """Reject CUDA arrays on a foreign device before exporting any capsule.
-
-    A custom context stream belongs to the context's resolved CUDA device.
-    Passing that handle to ``__dlpack__`` on a foreign producer device would
-    be unsafe, so this metadata-only preflight runs before the first producer
-    is exported.  The later descriptor check remains defense in depth against
-    a malformed capsule whose embedded device disagrees with its producer.
-    """
-    resolved_backend = int(context.backend)
-    resolved_device = int(context.device_id)
-    for array in arrays:
-        device_type, device_id = _dlpack.dlpack_device(array)
-        memory_space = _dlpack.memory_space_for_device(device_type)
-        if memory_space is None:
-            raise XTBloomNotSupportedError(
-                f"DLPack device type {device_type} is not supported by xTBloom "
-                "(only CPU, CPU-pinned host memory, and CUDA device memory are "
-                "usable)"
-            )
-        if memory_space != library.MEMORY_CUDA_DEVICE:
-            continue
-        if resolved_backend != library.BACKEND_CUDA:
-            raise XTBloomNotSupportedError(
-                "CUDA device arrays require the CUDA backend"
-            )
-        if not _same_device(device_id, resolved_device):
-            raise XTBloomNotSupportedError(
-                f"CUDA array on device {device_id} does not match the "
-                f"context's resolved device {resolved_device}"
-            )
-
-
-def _compute_array_batch(
-    batch: ArrayBatch,
-    *,
-    max_scc_iterations: int,
-    charge_tolerance: float,
-    energy_tolerance: float,
-    electronic_temperature: float,
-    scc_mixer: str | int,
-    scc_mixer_history: int,
-    scc_mixer_damping: float,
-    determinism: str | int,
-    compute_energy: bool,
-    compute_forces: bool,
-    compute_charges: bool,
-    compute_point_charge_forces: bool | None,
-    compute_strain: bool,
-    out: object | None,
-    result_memory: str = "host",
-) -> ArrayBatchResult:
-    """Consume all DLPack views and run one synchronous compute call.
-
-    The full request is validated before any output buffer is touched; every
-    committed DLPack view is released exactly once on both the success and the
-    failure path.
-    """
-    if result_memory not in ("host", "cuda"):
-        raise XTBloomValueError(
-            f"result_memory must be 'host' or 'cuda', got {result_memory!r}"
-        )
-    if result_memory == "cuda" and int(batch.backend) != library.BACKEND_CUDA:
-        raise XTBloomNotSupportedError(
-            "result_memory='cuda' requires the resolved CUDA backend; "
-            "run a CUDA ArrayBatch or use result_memory='host'"
-        )
-    arrays = batch._arrays
-    context = batch._context
-    context._create()
-
-    counts = _derive_batch_counts(arrays)
-    nsystems, natoms, npoints, response_elements = counts
-
-    out_spec = _normalize_out_spec(out)
-
-    # Device metadata is safe to inspect before capsule export.  Validate the
-    # entire request here so a foreign-device array cannot observe a custom
-    # stream handle owned by the context device, and no earlier producer is
-    # consumed before a later mismatch is diagnosed.
-    requested_arrays = [array for array in arrays.values() if array is not None]
-    requested_arrays.extend(out_spec.values())
-    _validate_array_devices_before_export(requested_arrays, context)
-
-    views: list[_dlpack.DLPackView] = []
-    keepalive: list[object] = []
-    output_owners: dict[str, object] = {}
-    arenas: list[_dlpack._ResultArena] = []
-    xtbloom_owned: list[_dlpack.DLPackResultBuffer] = []
-    committed_result: ArrayBatchResult | None = None
-    try:
-        batch_descriptor = library.Batch()
-        library._check_init(
-            "xtbloom_batch_init",
-            library.load_library().xtbloom_batch_init(
-                ctypes.byref(batch_descriptor), ctypes.sizeof(batch_descriptor)
-            ),
-        )
-        batch_descriptor.batch_size = nsystems
-        batch_descriptor.total_atoms = natoms
-        batch_descriptor.total_point_charges = npoints
-        batch_descriptor.total_charge_response_elements = response_elements
-
-        def consume_input(name: str, shape: tuple[int, ...]) -> _dlpack.DLPackView:
-            array = arrays.get(name)
-            if array is None:
-                expected_dtype = _dlpack.EXPECTED_INPUT_DTYPES.get(name)
-                if expected_dtype is None:
-                    expected_dtype = _PERIODIC_INPUT_DTYPES[name]
-                values = np.empty(0, dtype=expected_dtype)
-                keepalive.append(values)
-                array = values
-                shape = (0,)
-            expected_dtype = _dlpack.EXPECTED_INPUT_DTYPES.get(name)
-            if expected_dtype is None:
-                expected_dtype = _PERIODIC_INPUT_DTYPES[name]
-            view = _dlpack.consume_from_dlpack(
-                array,
-                expected_dtype=expected_dtype,
-                expected_shape=shape,
-                stream=context.stream,
-                expected_cuda_device=context.device_id,
-                copy=batch._copy,
-            )
-            views.append(view)
-            setattr(batch_descriptor, name, view.descriptor)
-            return view
-
-        # --- ragged batch inputs ------------------------------------------------
-        consume_input("molecular_charges", (nsystems,))
-        consume_input("atom_offsets", (nsystems + 1,))
-        consume_input("atomic_numbers", (natoms,))
-        consume_input("positions", (natoms, 3))
-        consume_input("unpaired_electrons", (nsystems,))
-        if arrays.get("spin_channels") is None:
-            # ABI-v2 value zero is explicit automatic mode. The native layer
-            # resolves it from unpaired_electrons, so generic DLPack inputs stay
-            # unread and zero-copy even when they live on a CUDA device.
-            default_spin = np.zeros(nsystems, dtype=np.int32)
-            keepalive.append(default_spin)
-            arrays["spin_channels"] = default_spin
-        consume_input("spin_channels", (nsystems,))
-        if arrays.get("point_charge_offsets") is not None:
-            consume_input("point_charge_offsets", (nsystems + 1,))
-            consume_input("point_charge_positions", (npoints, 3))
-            consume_input("point_charge_values", (npoints,))
-            consume_input("point_charge_gammas", (npoints,))
-        if arrays.get("charge_response_matrix") is not None:
-            consume_input("atomic_potential_shifts", (natoms,))
-            consume_input("charge_response_offsets", (nsystems + 1,))
-            consume_input("charge_response_matrix", (response_elements,))
-        if arrays.get("cell_matrices") is not None:
-            cell_shape = _array_shape(arrays["cell_matrices"])
-            consume_input("cell_matrices", cell_shape)
-            consume_input("periodic_axes", (nsystems,))
-
-        _validate_device_consistency(views, context)
-        options = _build_compute_options(
-            nsystems,
-            npoints,
-            model=batch._model,
-            max_scc_iterations=max_scc_iterations,
-            charge_tolerance=charge_tolerance,
-            energy_tolerance=energy_tolerance,
-            electronic_temperature=electronic_temperature,
-            scc_mixer=scc_mixer,
-            scc_mixer_history=scc_mixer_history,
-            scc_mixer_damping=scc_mixer_damping,
-            determinism=determinism,
-            compute_energy=compute_energy,
-            compute_forces=compute_forces,
-            compute_charges=compute_charges,
-            compute_point_charge_forces=compute_point_charge_forces,
-            compute_strain=compute_strain,
-        )
-        _validate_requested_outputs(out_spec, options.flags, npoints)
-        result = library.BatchResult()
-        library._check_init(
-            "xtbloom_batch_result_init",
-            library.load_library().xtbloom_batch_result_init(
-                ctypes.byref(result), ctypes.sizeof(result)
-            ),
-        )
-        _bind_outputs(
-            result,
-            out_spec,
-            views,
-            keepalive,
-            output_owners,
-            context.stream,
-            context.device_id,
-            nsystems,
-            natoms,
-            npoints,
-            flags=options.flags,
-            result_memory=result_memory,
-            context=context,
-            arenas=arenas,
-            xtbloom_owned=xtbloom_owned,
-        )
-        # Output views are part of the same device contract as inputs. Check
-        # them after binding, before native validation or any publication.
-        _validate_device_consistency(views, context)
-        library.compute_checked(context._create(), batch_descriptor, options, result)
-        array_result = ArrayBatchResult(output_owners, result_flags=int(result.flags))
-        array_result._attach_producers(arenas, xtbloom_owned)
-        committed_result = array_result
-        return array_result
-    finally:
-        _dlpack.release_all(views)
-        if committed_result is None:
-            # Uncommitted failure: no caller sees these handles, so every
-            # xTBloom-owned arena/producer reference must be released now to
-            # keep failure paths leak-free and allocation-counted.
-            for producer in xtbloom_owned:
-                producer.close()
-            for arena in arenas:
-                arena.close()
-
-
-def _derive_batch_counts(arrays: dict[str, object | None]) -> tuple[int, int, int, int]:
-    """Derive the ragged-batch extents from the input array shapes.
-
-    Only metadata is read; native offset-value validation remains the
-    authoritative check because it handles host and device storage
-    identically.
-    """
-    molecular_shape = _array_shape(arrays["molecular_charges"])
-    if len(molecular_shape) != 1:
-        raise XTBloomValueError(
-            f"molecular_charges must be one-dimensional, got {molecular_shape}"
-        )
-    nsystems = molecular_shape[0]
-    if nsystems < 1:
-        raise XTBloomValueError("a batch needs at least one system")
-    atom_offsets_shape = _array_shape(arrays["atom_offsets"])
-    if atom_offsets_shape != (nsystems + 1,):
-        raise XTBloomValueError(
-            f"atom_offsets must have shape ({nsystems + 1},), got {atom_offsets_shape}"
-        )
-    atomic_numbers_shape = _array_shape(arrays["atomic_numbers"])
-    if len(atomic_numbers_shape) != 1:
-        raise XTBloomValueError(
-            f"atomic_numbers must be one-dimensional, got {atomic_numbers_shape}"
-        )
-    natoms = atomic_numbers_shape[0]
-    if _array_shape(arrays["positions"]) != (natoms, 3):
-        raise XTBloomValueError(
-            f"positions must have shape ({natoms}, 3), got "
-            f"{_array_shape(arrays['positions'])}"
-        )
-    npoints = 0
-    if arrays["point_charge_offsets"] is not None:
-        offsets_shape = _array_shape(arrays["point_charge_offsets"])
-        if offsets_shape != (nsystems + 1,):
-            raise XTBloomValueError(
-                f"point_charge_offsets must have shape ({nsystems + 1},), "
-                f"got {offsets_shape}"
-            )
-        point_positions_shape = _array_shape(arrays["point_charge_positions"])
-        if len(point_positions_shape) != 2 or point_positions_shape[1] != 3:
-            raise XTBloomValueError(
-                "point_charge_positions must have shape (npoints, 3), got "
-                f"{point_positions_shape}"
-            )
-        npoints = point_positions_shape[0]
-        if _array_shape(arrays["point_charge_values"]) != (npoints,):
-            raise XTBloomValueError("point charge values must match the position count")
-        if _array_shape(arrays["point_charge_gammas"]) != (npoints,):
-            raise XTBloomValueError("point charge gammas must match the position count")
-    response_elements = 0
-    if arrays["charge_response_matrix"] is not None:
-        response_matrix_shape = _array_shape(arrays["charge_response_matrix"])
-        if len(response_matrix_shape) != 1:
-            raise XTBloomValueError(
-                "charge_response_matrix must be one-dimensional, got "
-                f"{response_matrix_shape}"
-            )
-        response_elements = response_matrix_shape[0]
-        if _array_shape(arrays["charge_response_offsets"]) != (nsystems + 1,):
-            raise XTBloomValueError(
-                f"charge_response_offsets must have shape ({nsystems + 1},)"
-            )
-        if _array_shape(arrays["atomic_potential_shifts"]) != (natoms,):
-            raise XTBloomValueError(
-                f"atomic_potential_shifts must have shape ({natoms},)"
-            )
-    if arrays["cell_matrices"] is not None:
-        cell_shape = _array_shape(arrays["cell_matrices"])
-        if cell_shape not in ((nsystems, 9), (nsystems, 3, 3)):
-            raise XTBloomValueError(
-                "cell_matrices must have shape "
-                f"({nsystems}, 9) or ({nsystems}, 3, 3), got {cell_shape}"
-            )
-        if _array_shape(arrays["periodic_axes"]) != (nsystems,):
-            raise XTBloomValueError(f"periodic_axes must have shape ({nsystems},)")
-    return nsystems, natoms, npoints, response_elements
-
-
-def _validate_device_consistency(
-    views: Sequence[_dlpack.DLPackView], context: Context
-) -> None:
-    """Require all CUDA views to belong to the context's resolved device.
-
-    Host views are usable on any backend (a CUDA context stages host
-    buffers).  CUDA views require the CUDA backend and the exact context
-    device: xTBloom never performs an implicit cross-device copy.
-    """
-    cuda_views = [v for v in views if v.memory_space == library.MEMORY_CUDA_DEVICE]
-    if not cuda_views:
-        return
-    if int(context.backend) != library.BACKEND_CUDA:
-        raise XTBloomNotSupportedError("CUDA device arrays require the CUDA backend")
-    resolved = int(context.device_id)
-    for view in cuda_views:
-        if not _same_device(view.device_id, resolved):
-            raise XTBloomNotSupportedError(
-                f"CUDA array on device {view.device_id} does not match the "
-                f"context's resolved device {resolved}"
-            )
-
-
-def _same_device(device_id: int, resolved_device: int) -> bool:
-    """Return whether one reported CUDA ordinal matches the context device."""
-    return int(device_id) == int(resolved_device)
-
-
-def _build_compute_options(
-    nsystems: int,
-    npoints: int,
-    *,
-    model: int,
-    max_scc_iterations: int,
-    charge_tolerance: float,
-    energy_tolerance: float,
-    electronic_temperature: float,
-    scc_mixer: str | int,
-    scc_mixer_history: int,
-    scc_mixer_damping: float,
-    determinism: str | int,
-    compute_energy: bool,
-    compute_forces: bool,
-    compute_charges: bool,
-    compute_point_charge_forces: bool | None,
-    compute_strain: bool,
-) -> library.ComputeOptions:
-    """Validate settings and build the ``xtbloom_compute_options_t`` mirror."""
-    options = library.ComputeOptions()
-    library._check_init(
-        "xtbloom_compute_options_init",
-        library.load_library().xtbloom_compute_options_init(
-            ctypes.byref(options), ctypes.sizeof(options)
-        ),
-    )
-    options.scc_start_mode = library.SCC_START_FRESH
-    options.model = model
-    flags = 0
-    if compute_energy:
-        flags |= library.COMPUTE_ENERGY
-    if compute_forces:
-        flags |= library.COMPUTE_FORCES
-    if compute_charges:
-        flags |= library.COMPUTE_ATOMIC_CHARGES
-    if npoints and compute_point_charge_forces is not False:
-        flags |= library.COMPUTE_POINT_CHARGE_FORCES
-    if compute_strain:
-        flags |= library.COMPUTE_STRAIN_DERIVATIVES
-    options.flags = flags
-    options.max_scc_iterations = _as_integer("max_scc_iterations", max_scc_iterations)
-    options.charge_tolerance = float(charge_tolerance)
-    options.energy_tolerance = float(energy_tolerance)
-    options.electronic_temperature = (
-        float(electronic_temperature) * library.KELVIN_TO_HARTREE
-    )
-    options.scc_mixer = int(_validated_compute_setting("scc_mixer", scc_mixer))
-    options.scc_mixer_history = int(
-        _validated_compute_setting("scc_mixer_history", scc_mixer_history)
-    )
-    options.scc_mixer_damping = float(
-        _validated_compute_setting("scc_mixer_damping", scc_mixer_damping)
-    )
-    options.determinism = int(_validated_compute_setting("determinism", determinism))
-    library.require_compute_options_v3(
-        options.scc_mixer,
-        options.scc_mixer_history,
-        options.scc_mixer_damping,
-        options.determinism,
-    )
-    return options
-
-
-def _normalize_out_spec(out: object | None) -> dict[str, object]:
-    """Validate and normalize the ``out=`` output-policy mapping.
-
-    A known output mapped to ``None`` is equivalent to omitting that entry,
-    so the selected ``result_memory`` policy still owns its allocation.
-    """
-    if out is None:
-        return {}
-    if not isinstance(out, dict):
-        raise XTBloomValueError("out must be a mapping of output names to arrays")
-    aliases = {"atomic_charges": "charges"}
-    normalized: dict[str, object] = {}
-    for name, array in out.items():
-        canonical = aliases.get(name, name)
-        if canonical not in _EXPECTED_OUTPUT_DTYPES:
-            raise XTBloomValueError(f"unknown output name {name!r}")
-        if array is None:
-            continue
-        if canonical in normalized:
-            raise XTBloomValueError(f"output {name!r} was supplied more than once")
-        if _array_adapter.is_lazy(array):
-            raise XTBloomNotSupportedError(
-                f"lazy/tracer objects cannot be used as {name} output buffers"
-            )
-        if _array_adapter.is_writable(array) is False:
-            raise BufferError(
-                f"output array {name!r} from {_array_adapter.backend_name(array)} "
-                "is not writable; xTBloom never mutates read-only or JAX arrays"
-            )
-        normalized[canonical] = array
-    return normalized
-
-
-def _validate_requested_outputs(
-    out_spec: dict[str, object], flags: int, npoints: int
-) -> None:
-    """Reject output buffers that the selected compute policy would ignore."""
-    requested = {
-        "energies": bool(flags & library.COMPUTE_ENERGY),
-        "forces": bool(flags & library.COMPUTE_FORCES),
-        "charges": bool(flags & library.COMPUTE_ATOMIC_CHARGES),
-        "point_charge_forces": bool(
-            npoints and flags & library.COMPUTE_POINT_CHARGE_FORCES
-        ),
-        "strain_derivatives": bool(flags & library.COMPUTE_STRAIN_DERIVATIVES),
-        # Native diagnostics are mandatory for every nonempty batch.
-        "scc_iterations": True,
-        "scc_converged": True,
-        "per_system_status": True,
-    }
-    ignored = [name for name in out_spec if not requested[name]]
-    if ignored:
-        raise XTBloomValueError(
-            "out contains buffers for properties that were not requested: "
-            + ", ".join(ignored)
-        )
-
-
-def _bind_outputs(
-    result: library.BatchResult,
-    out_spec: dict[str, object],
-    views: list[_dlpack.DLPackView],
-    keepalive: list[object],
-    output_owners: dict[str, object],
-    stream: int | None,
-    expected_cuda_device: int,
-    nsystems: int,
-    natoms: int,
-    npoints: int,
-    *,
-    flags: int,
-    result_memory: str = "host",
-    context: Context | None = None,
-    arenas: list[_dlpack._ResultArena] | None = None,
-    xtbloom_owned: list[_dlpack.DLPackResultBuffer] | None = None,
-) -> None:
-    """Bind every requested output buffer, honoring the ``out=`` policy.
-
-    Omitted outputs follow ``result_memory``: ``"host"`` allocates a NumPy
-    array as before, while ``"cuda"`` packs all xTBloom-owned slices into one
-    device arena on the context device and hands back native
-    :class:`DLPackResultBuffer` producers.  A supplied ``out=`` buffer always
-    wins over the arena.
-    """
-    specs = (
-        ("energies", "energies", (nsystems,), np.float64),
-        ("forces", "forces", (natoms, 3), np.float64),
-        ("charges", "atomic_charges", (natoms,), np.float64),
-        ("point_charge_forces", "point_charge_forces", (npoints, 3), np.float64),
-        ("strain_derivatives", "strain_derivatives", (nsystems, 9), np.float64),
-        ("scc_iterations", "scc_iterations", (nsystems,), np.int32),
-        ("scc_converged", "scc_converged", (nsystems,), np.uint8),
-        ("per_system_status", "per_system_status", (nsystems,), np.int32),
-    )
-    requested = _requested_output_mask(flags, npoints)
-    if result_memory == "cuda":
-        # A device arena can only be allocated on a live context; the
-        # ``result_memory="cuda"`` callers always pass one.
-        assert context is not None
-        cuda_owned: list[tuple[str, str, tuple[int, ...], npt.DTypeLike]] = [
-            (public_name, field_name, shape, dtype)
-            for public_name, field_name, shape, dtype in specs
-            if requested[public_name]
-            and public_name not in out_spec
-            and _dlpack._dlpack_bytes(shape, 1) != 0
-        ]
-        if cuda_owned:
-            arena, offsets = _allocate_result_arena(context, cuda_owned)
-            arenas is not None and arenas.append(arena)
-            base_pointer = arena.base_pointer()
-            for public_name, field_name, shape, dtype in cuda_owned:
-                dtype = np.dtype(dtype)
-                view = _dlpack.DLPackResultBuffer(
-                    arena=arena,
-                    byte_offset=offsets[public_name],
-                    size_bytes=_dlpack._dlpack_bytes(shape, dtype.itemsize),
-                    shape=shape,
-                    dtype=dtype,
-                    memory_space=library.MEMORY_CUDA_DEVICE,
-                    device_id=context.device_id,
-                    stream=stream,
-                )
-                xtbloom_owned is not None and xtbloom_owned.append(view)
-                setattr(
-                    result,
-                    field_name,
-                    library.Buffer(
-                        ctypes.c_void_p(base_pointer + offsets[public_name]),
-                        view.size_bytes,
-                        library.MEMORY_CUDA_DEVICE,
-                        0,
-                    ),
-                )
-                output_owners[public_name] = view
-    for public_name, field_name, shape, dtype in specs:
-        if not requested[public_name]:
-            setattr(result, field_name, library.Buffer(None, 0, library.MEMORY_HOST, 0))
-            continue
-        if result_memory == "cuda" and public_name not in out_spec:
-            continue
-        owner = _bind_one_output(
-            result,
-            field_name,
-            out_spec.get(public_name),
-            shape,
-            dtype,
-            views,
-            keepalive,
-            stream,
-            expected_cuda_device,
-        )
-        if owner is not None:
-            output_owners[public_name] = owner
-
-
-def _requested_output_mask(flags: int, npoints: int) -> dict[str, bool]:
-    """Return the requested-output mask for one compute flag set."""
-    return {
-        "energies": bool(flags & library.COMPUTE_ENERGY),
-        "forces": bool(flags & library.COMPUTE_FORCES),
-        "charges": bool(flags & library.COMPUTE_ATOMIC_CHARGES),
-        "point_charge_forces": bool(
-            npoints and flags & library.COMPUTE_POINT_CHARGE_FORCES
-        ),
-        "strain_derivatives": bool(flags & library.COMPUTE_STRAIN_DERIVATIVES),
-        "scc_iterations": True,
-        "scc_converged": True,
-        "per_system_status": True,
-    }
-
-
-def _allocate_result_arena(
-    context: Context,
-    outputs: list[tuple[str, str, tuple[int, ...], npt.DTypeLike]],
-) -> tuple[_dlpack._ResultArena, dict[str, int]]:
-    """Allocate one packed, alignment-checked device arena for ``outputs``.
-
-    Slices are laid out at 64-byte granularity (the alignment DLPack
-    consumers such as JAX, CuPy, and PyTorch expect for imported memory;
-    ``cudaMalloc`` already returns 256-byte-aligned bases and the packed
-    arena adds no per-slice alignment loss).  Returns the native arena wrapper
-    and a mapping of public output name to byte offset.  All failures raise
-    before any arena reference is leaked.
-    """
-    alignment = 64
-    offset = 0
-    offsets: dict[str, int] = {}
-    for public_name, _, shape, dtype in outputs:
-        dtype = np.dtype(dtype)
-        byte_count = _dlpack._dlpack_bytes(shape, dtype.itemsize)
-        if byte_count == 0:
-            offsets[public_name] = 0
-            continue
-        if byte_count > _dlpack._POINTER_MAX:
-            raise XTBloomRuntimeError(
-                f"output {public_name} requires {byte_count} bytes, which "
-                "exceeds the addressable arena extent"
-            )
-        offset = -(-offset // alignment) * alignment
-        offsets[public_name] = offset
-        offset += byte_count
-    if offset == 0 or offset > _dlpack._POINTER_MAX:
-        raise XTBloomValueError(
-            "result_memory='cuda' requires at least one nonempty requested output "
-            "within the addressable arena extent"
-        )
-    options = library.ResultOwnerOptions()
-    library._check_init(
-        "xtbloom_result_owner_options_init",
-        library.load_library().xtbloom_result_owner_options_init(
-            ctypes.byref(options), ctypes.sizeof(options)
-        ),
-    )
-    options.memory_space = library.MEMORY_CUDA_DEVICE
-    options.device_id = int(context.device_id)
-    options.size_bytes = offset
-    options.reserved = 0
-    handle = ctypes.c_void_p()
-    status = library.load_library().xtbloom_result_owner_create(
-        ctypes.byref(options), ctypes.byref(handle)
-    )
-    if status != library.STATUS_SUCCESS:
-        raise XTBloomRuntimeError(
-            "xtbloom_result_owner_create failed with "
-            f"{library.status_string(status)}: {library.get_last_error()}",
-            status,
-        )
-    return _dlpack._ResultArena(handle), offsets
-
-
-def _bind_one_output(
-    result: library.BatchResult,
-    field_name: str,
-    array: object | None,
-    shape: tuple[int, ...],
-    dtype: npt.DTypeLike,
-    views: list[_dlpack.DLPackView],
-    keepalive: list[object],
-    stream: int | None,
-    expected_cuda_device: int,
-) -> object | None:
-    """Bind one output descriptor and return the array the result must expose.
-
-    ``out=`` arrays are consumed as writable DLPack views; otherwise a host
-    numpy owner is allocated and returned.  Empty outputs bind the null
-    buffer and return ``None``.
-    """
-    resolved_dtype = np.dtype(dtype)
-    if array is not None:
-        actual = _array_shape(array)
-        if actual != shape:
-            raise XTBloomValueError(
-                f"output array must have shape {shape}, got {actual}"
-            )
-        view = _dlpack.consume_from_dlpack(
-            array,
-            expected_dtype=resolved_dtype,
-            expected_shape=shape,
-            stream=stream,
-            expected_cuda_device=expected_cuda_device,
-            # Outputs must always alias the caller's buffer. Allowing the
-            # batch input copy policy here would make a producer-side temporary
-            # receive the result while the advertised ``out=`` array stays
-            # unchanged.
-            copy=False,
-            writable_required=True,
-            writable_hint=_array_adapter.is_writable(array),
-        )
-        views.append(view)
-        setattr(result, field_name, view.as_output_buffer())
-        return array
-    if not shape:
-        setattr(result, field_name, library.Buffer(None, 0, library.MEMORY_HOST, 0))
-        return None
-    owner = np.empty(shape, dtype=resolved_dtype)
-    keepalive.append(owner)
-    setattr(
-        result,
-        field_name,
-        library.Buffer(
-            ctypes.cast(owner.ctypes.data, ctypes.c_void_p),
-            owner.nbytes,
-            library.MEMORY_HOST,
-            0,
-        ),
-    )
-    return owner
-
-
-class ArrayBatchResult:
-    """Packed batch results whose arrays follow the caller's output policy.
-
-    By default every array is a freshly allocated host numpy array.  When the
-    associated ``out=`` buffers were supplied, the corresponding attributes
-    reference those caller-owned arrays instead.  With
-    ``result_memory="cuda"``, xTBloom-owned outputs are
-    :class:`xtbloom._dlpack.DLPackResultBuffer` producers that importing
-    frameworks consume through ``from_dlpack`` without a host copy.
-    """
-
-    def __init__(self, data: dict[str, object], result_flags: int) -> None:
-        self._data = dict(data)
-        self.result_flags = int(result_flags)
-        self._arenas: list[_dlpack._ResultArena] = []
-        self._producers: list[object] = []
-
-    def _attach_producers(
-        self,
-        arenas: Sequence[_dlpack._ResultArena],
-        producers: Sequence[object],
-    ) -> None:
-        """Keep xTBloom-owned arenas and DLPack producers alive with this result.
-
-        Closing the result releases only the producer reference; each exported
-        capsule and each live :class:`DLPackResultBuffer` independently retain
-        the arena, so finished bytes survive this result and its compute
-        context.
-        """
-        self._arenas.extend(arenas)
-        self._producers.extend(producers)
-
-    def _require(self, name: str) -> object:
-        if name not in self._data:
-            raise XTBloomValueError(f"{name} was not requested or has no storage")
-        return self._data[name]
-
-    @property
-    def energies(self) -> object:
-        """Per-system energies in Hartree, shape ``(nsystems,)``."""
-        return self._require("energies")
-
-    @property
-    def forces(self) -> object:
-        """Per-atom forces in Hartree/bohr, shape ``(natoms, 3)``."""
-        return self._require("forces")
-
-    @property
-    def charges(self) -> object:
-        """Per-atom partial charges, shape ``(natoms,)``."""
-        return self._require("charges")
-
-    @property
-    def point_charge_forces(self) -> object:
-        """Per-point-charge forces, or ``None`` when no points were present."""
-        return self._data.get("point_charge_forces")
-
-    @property
-    def strain_derivatives(self) -> object:
-        """Per-system row-major ``dE/d(strain)`` values in Hartree."""
-        return self._data.get("strain_derivatives")
-
-    @property
-    def scc_iterations(self) -> object:
-        """Per-system SCC iteration counts, shape ``(nsystems,)``."""
-        return self._require("scc_iterations")
-
-    @property
-    def scc_converged(self) -> object:
-        """Per-system SCC convergence flags, shape ``(nsystems,)``."""
-        return self._require("scc_converged")
-
-    @property
-    def per_system_status(self) -> object:
-        """Per-system native status codes, shape ``(nsystems,)``."""
-        return self._require("per_system_status")
-
-    @property
-    def failed_indices(self) -> object:
-        """Indices whose SCC/eigensolver status is not successful.
-
-        Requires host numpy ``per_system_status``/``scc_converged`` (the
-        default output policy).  Device-resident diagnostic arrays produced by
-        ``result_memory="cuda"`` raise a precise error instead.
-        """
-        status = self._require("per_system_status")
-        converged = self._require("scc_converged")
-        if not isinstance(status, np.ndarray) or not isinstance(converged, np.ndarray):
-            raise XTBloomNotSupportedError(
-                "failed_indices requires host numpy status arrays; provide "
-                "per_system_status/scc_converged without out= or keep them on the host"
-            )
-        return np.flatnonzero((status != library.STATUS_SUCCESS) | (converged != 1))
-
-    def get(self, name: str) -> object:
-        """Return one packed result array by name."""
-        if name == "point_charge_forces":
-            return self.point_charge_forces
-        if name not in {
-            "energies",
-            "forces",
-            "charges",
-            "strain_derivatives",
-            "scc_iterations",
-            "scc_converged",
-            "per_system_status",
-        }:
-            raise XTBloomValueError(f"attribute {name!r} is not available")
-        return self._require(name)
-
-    def close(self) -> None:
-        """Release the xTBloom-owned arena producer references (idempotent).
-
-        Host NumPy and caller-owned ``out=`` arrays are unaffected. The
-        returned :class:`DLPackResultBuffer` producers retain the arena
-        independently, so they keep the finished bytes alive after this result
-        is closed and can still be exported; their own ``close()``/``delete()``
-        (or garbage collection) releases each of those references.
-        """
-        arenas, self._arenas = self._arenas, []
-        for arena in arenas:
-            arena.close()
-
-    def __del__(self) -> None:
-        """Release any xTBloom-owned arena if the result is not closed explicitly."""
-        # Finalizers must never mask interpreter shutdown or user errors.
-        with contextlib.suppress(Exception):
-            self.close()
-
-    def __enter__(self) -> ArrayBatchResult:  # noqa: PYI034 - 3.10 lacks Self
-        """Use as a context manager so xTBloom-owned storage is released."""
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        """Release xTBloom-owned storage when leaving a ``with`` block."""
-        self.close()
-
-
-def compute_arrays(
-    atom_offsets: object,
-    atomic_numbers: object,
-    positions: object,
-    molecular_charges: object,
-    unpaired_electrons: object,
-    spin_channels: object | None = None,
-    point_charge_offsets: object | None = None,
-    point_charge_positions: object | None = None,
-    point_charge_values: object | None = None,
-    point_charge_gammas: object | None = None,
-    atomic_potential_shifts: object | None = None,
-    charge_response_offsets: object | None = None,
-    charge_response_matrix: object | None = None,
-    cell_matrices: object | None = None,
-    periodic_axes: object | None = None,
-    *,
-    method: str = "GFN2-xTB",
-    copy: bool = False,
-    backend: str | int = "auto",
-    device_id: int | None = None,
-    cpu_threads: int = 1,
-    stream: int | None = None,
-    max_scc_iterations: int = 250,
-    charge_tolerance: float = 1.0e-6,
-    energy_tolerance: float = 1.0e-8,
-    electronic_temperature: float = 300.0,
-    scc_mixer: str | int = "modified_broyden",
-    scc_mixer_history: int = library.DEFAULT_SCC_MIXER_HISTORY,
-    scc_mixer_damping: float = library.DEFAULT_SCC_MIXER_DAMPING,
-    determinism: str | int = "default",
-    compute_strain: bool = False,
-    out: object | None = None,
-    result_memory: str = "host",
-) -> ArrayBatchResult:
-    """One-shot packed inference; a convenience alias of :class:`ArrayBatch`.
-
-    Builds a temporary :class:`ArrayBatch` from the flat descriptor arrays,
-    computes with the given options, and returns an :class:`ArrayBatchResult`.
-    ``out=`` and ``result_memory`` follow :meth:`ArrayBatch.compute`.
-    ``method`` follows :class:`ArrayBatch` and defaults to GFN2-xTB.
-    """
-    batch = ArrayBatch(
-        atom_offsets,
-        atomic_numbers,
-        positions,
-        molecular_charges,
-        unpaired_electrons,
-        spin_channels=spin_channels,
-        point_charge_offsets=point_charge_offsets,
-        point_charge_positions=point_charge_positions,
-        point_charge_values=point_charge_values,
-        point_charge_gammas=point_charge_gammas,
-        atomic_potential_shifts=atomic_potential_shifts,
-        charge_response_offsets=charge_response_offsets,
-        charge_response_matrix=charge_response_matrix,
-        cell_matrices=cell_matrices,
-        periodic_axes=periodic_axes,
-        method=method,
-        copy=copy,
-        backend=backend,
-        device_id=device_id,
-        cpu_threads=cpu_threads,
-        stream=stream,
-    )
-    with batch:
-        return batch.compute(
-            max_scc_iterations=max_scc_iterations,
-            charge_tolerance=charge_tolerance,
-            energy_tolerance=energy_tolerance,
-            electronic_temperature=electronic_temperature,
-            scc_mixer=scc_mixer,
-            scc_mixer_history=scc_mixer_history,
-            scc_mixer_damping=scc_mixer_damping,
-            determinism=determinism,
-            compute_strain=compute_strain,
-            out=out,
-            result_memory=result_memory,
-        )
-
+_DEFAULT_COMPUTE_BATCH = _compute_batch
 
 __all__ = [
     "ELEMENT_SYMBOLS",

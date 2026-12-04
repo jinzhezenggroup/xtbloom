@@ -602,3 +602,46 @@ def test_efield_zero_equivalent_to_none() -> None:
     plain = _water_calculator().singlepoint()
     assert zero.energy == pytest.approx(plain.energy, abs=0.0)
     assert zero.get("dipole_moments") is None
+
+
+def test_calculator_and_batch_calculator_reuse_cached_plan() -> None:
+    """Fixed-topology singlepoint and unsliced batch calls reuse one native Plan."""
+    from xtbloom import BatchCalculator
+
+    with _water_calculator() as calc:
+        first = calc.singlepoint()
+        slot_after_first = calc._context._cached_plan_slot
+        assert slot_after_first is not None
+        first_plan = slot_after_first.plan
+        assert first_plan is not None
+
+        displaced = calc.positions.copy()
+        displaced[0, 2] += 0.02
+        calc.update(positions=displaced)
+        second = calc.singlepoint()
+        assert calc._context._cached_plan_slot is slot_after_first
+        assert calc._context._cached_plan_slot.plan is first_plan
+        assert second.energy != pytest.approx(first.energy, abs=1e-9)
+
+        # Changing a compute policy setting replaces the cached plan cleanly.
+        calc.set("electronic_temperature", 600.0)
+        calc.singlepoint()
+        assert calc._context._cached_plan_slot is not slot_after_first
+        assert first_plan._closed
+
+    structures = [
+        Structure(np.array([8, 1, 1]), _water_calculator().positions),
+        Structure(np.array([1, 1]), np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]])),
+    ]
+    with BatchCalculator(structures, method="GFN2-xTB") as batch_calc:
+        batch_first = batch_calc.compute(raise_on_failure=True)
+        batch_slot = batch_calc._context._cached_plan_slot
+        assert batch_slot is not None and batch_slot.plan is not None
+        batch_plan = batch_slot.plan
+        displaced_batch = structures[0].positions.copy()
+        displaced_batch[0, 2] += 0.02
+        structures[0].update(positions=displaced_batch)
+        batch_second = batch_calc.compute(raise_on_failure=True)
+        assert batch_calc._context._cached_plan_slot is batch_slot
+        assert batch_calc._context._cached_plan_slot.plan is batch_plan
+        assert not np.allclose(batch_first.energies, batch_second.energies, atol=1e-9)

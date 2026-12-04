@@ -2339,6 +2339,18 @@ if(XTBLOOM_BUILD_TESTS)
     endif()
   endif()
 
+  add_test(
+    NAME xtbloom.abi_mirrors
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/check_abi_mirrors.py
+            --source-root ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+  add_test(
+    NAME xtbloom.abi_mirrors_self_test
+    COMMAND ${Python3_EXECUTABLE} -m unittest discover
+            -s ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi
+            -p test_check_abi_mirrors.py -v
+  )
+
   if(BUILD_SHARED_LIBS AND UNIX AND NOT APPLE)
     add_test(
       NAME xtbloom.abi_symbols
