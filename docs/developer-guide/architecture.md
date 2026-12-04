@@ -406,6 +406,60 @@ code and every separately installed CUDA or MKL provider remain under vendor ter
 provenance and packaging contract are recorded in `cmake/3rdparty/implib_manifest.json` and
 `THIRD_PARTY_NOTICES.md`.
 
+### Backend capability boundary and future ROCm extension
+
+xTBloom deliberately does not add a separate speculative capability-bitmask C API. Instead, the
+public status codes returned by `xtbloom_context_create`, `xtbloom_plan_create`,
+`xtbloom_result_owner_create`, `xtbloom_compute`, and `xtbloom_compute_enqueue` are the canonical
+capability-reporting boundary:
+
+- `XTBLOOM_STATUS_INVALID_ARGUMENT`: unknown integer tag values, short or oversized headers,
+  non-zero reserved fields, or descriptors inconsistent with the selected backend (such as a CUDA
+  device buffer submitted to a CPU context).
+- `XTBLOOM_STATUS_NOT_SUPPORTED`: reserved ABI tags or entry points whose backend surface is not
+  implemented (`XTBLOOM_BACKEND_ROCM`, `XTBLOOM_MEMORY_ROCM_DEVICE`, and `xtbloom_compute_enqueue`
+  on CPU contexts). Reserved tags never fall back to CPU or CUDA, and `XTBLOOM_BACKEND_AUTO` probes
+  only implemented backends (`CUDA`, then `CPU`).
+- `XTBLOOM_STATUS_NOT_IMPLEMENTED`: well-formed requests targeting an unimplemented model/feature
+  combination on an otherwise supported backend (such as native 3D periodic cells with GFN1-xTB).
+- `XTBLOOM_STATUS_BACKEND_UNAVAILABLE`: an implemented backend was requested (or constrained via an
+  explicit `device_id >= 0` or non-null `stream` under `XTBLOOM_BACKEND_AUTO`), but its runtime
+  library cohort or hardware device is unavailable on the host.
+
+Every pre-commit rejection leaves caller output slices, sentinel `result.flags`, and reusable
+context/request state untouched.
+
+To keep `include/xtbloom/xtbloom.h`, `src/api.cpp`, and `src/runtime/backend.hpp` free of vendor
+headers while reserving a clean seam for a future HIP/ROCm backend (tracked from #397 and future
+model/release gates such as #375 and #398), any future ROCm implementation must satisfy these
+concrete mappings and invariants:
+
+1. **Context, device, and stream mapping:** `XTBLOOM_BACKEND_ROCM` maps `options.device_id` (`-1`
+   resolved via `hipGetDevice` / `hipGetDeviceCount`, or an explicit non-negative HIP ordinal) and
+   borrows `options.stream` as `hipStream_t` (`nullptr` selects the default stream). Every public
+   entry and error exit must save and restore the calling thread's current HIP device (`hipGetDevice`
+   / `hipSetDevice`), matching CUDA's `CudaDeviceGuard`. Synchronous `xtbloom_compute` must reject
+   active `hipStreamIsCapturing` before touching caller outputs.
+2. **Memory spaces, staging, and DLPack:** `XTBLOOM_MEMORY_HOST`, `XTBLOOM_MEMORY_ROCM_DEVICE`, and
+   mixed descriptors must validate device pointer ownership and ordinal affinity through
+   `hipPointerGetAttributes` before staging or kernel launch without host-dereferencing device
+   pointers. CUDA device buffers on a ROCm context and ROCm device buffers on CPU/CUDA contexts fail
+   validation before execution. `ResultOwner` and DLPack export map `XTBLOOM_MEMORY_ROCM_DEVICE` to
+   `kDLROCM` (`device_type = 10`) with deterministic device restoration on arena free.
+3. **Provider isolation, workspaces, and Graphs:** `Context` owns an incomplete-type cache pointer
+   (analogous to `std::shared_ptr<Gfn2CudaExecutionCache>`) so common runtime translation units
+   never include HIP headers. Host-side runtime loading must use generated symbol-table shims for
+   `amdhip64`, `rocblas`, and `rocsolver` (with reviewed third-party licensing/provenance updates)
+   so `libxtbloom` loads cleanly on hosts without ROCm installed. Fixed-topology plan/context
+   arenas, strict whole-batch `WARM` epoch identity, peer-local quiet-NaN failure publication, and
+   `hipGraph_t` / `hipGraphExec_t` replay (or a host-free bounded chunked fallback where `rocSOLVER`
+   routines reject stream capture) must match CPU/CUDA binary64 equations and tolerances.
+4. **Build, packaging, and validation:** CMake must gate ROCm behind an explicit
+   `-DXTBLOOM_ENABLE_ROCM=OFF|ON` option (never silent `AUTO` in validation), ship separate
+   platform-tagged packages/extras audited by `tools/licensing/check_licenses.py`, and qualify
+   `host`/`device`/`mixed` public conformance plus device memory/race/sync sanitizers on real AMD
+   GPU hardware before reporting ROCm as supported.
+
 ## Correctness strategy
 
 Correctness gates optimization. Committed conformance cases are generated
@@ -418,6 +472,21 @@ Tolerance targets belong to the versioned conformance corpus and executable
 tests rather than prose documentation. CPU and CUDA use the same equations and
 parameters, with deterministic reductions available for debugging even when a
 production path uses a different valid reduction order.
+
+### Native coverage and GPU verification boundary
+
+Hosted GCC CI instruments both the core CPU build (`cpp-core`) and the LP64 provider-backed shared
+public CPU build (`cpp-public`) with atomic gcov counters (`-fprofile-arcs -ftest-coverage
+-fprofile-update=atomic`), captures line and branch coverage (`lcov --rc branch_coverage=1`), and
+asserts that each Cobertura report records nonzero line and branch totals before uploading. Both
+reports carry the shared `cpp` Codecov flag alongside their per-job `cpp-core` / `cpp-public` flags,
+and `codecov.yml` publishes informational `codecov/project` (`cpp` and `python`) statuses with
+`require_changes: false` so test-only pull requests still report aggregate C++ coverage deltas.
+Public API allocation-failure paths are exercised deterministically in a standalone
+`XTBLOOM_ALLOCATION_FAULT_INJECTION_TESTING` test binary without modifying production library bytes
+or exhausting host memory. Hosted CPU coverage intentionally excludes `#if defined(XTBLOOM_HAS_CUDA)`
+device translation units; CUDA-only public and kernel paths are governed by real-GPU conformance and
+Compute Sanitizer verification (#398) rather than stubbed CPU coverage percentages.
 
 ## Performance strategy
 

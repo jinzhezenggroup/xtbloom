@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "runtime/cpu_worker_pool.hpp"
+#include "runtime/fault_injection.hpp"
 #include "runtime/gfn1_cpu_execution.hpp"
 #include "runtime/gfn2_cpu_execution.hpp"
 #if defined(XTBLOOM_HAS_CUDA)
@@ -110,7 +111,7 @@ xtbloom_status_t create_context(const xtbloom_context_options_t& options, Contex
     }
   }
 
-  Context* created = new (std::nothrow) Context{};
+  Context* created = should_fail_allocation_for_testing() ? nullptr : new (std::nothrow) Context{};
   if (created == nullptr) {
     error = "failed to allocate a xtbloom context";
     return XTBLOOM_STATUS_ALLOCATION_FAILED;
@@ -146,6 +147,9 @@ xtbloom_status_t ensure_cpu_worker_pool(Context& context, std::string& error) {
     return XTBLOOM_STATUS_SUCCESS;
   }
   try {
+    if (should_fail_allocation_for_testing()) {
+      throw std::bad_alloc{};
+    }
     auto pool = std::make_shared<CpuWorkerPool>(resolve_cpu_threads(context.cpu_threads));
 #if defined(XTBLOOM_CPU_WORKER_TEARDOWN_TESTING)
     pool->set_force_background_claim_for_testing(true);
@@ -170,10 +174,16 @@ xtbloom_status_t ensure_gfn1_cpu_execution_cache(Context& context, std::string& 
      * allocation failure leaves the context untouched and retryable. */
     std::shared_ptr<CpuWorkerPool> pool = context.cpu_worker_pool;
     if (pool == nullptr) {
+      if (should_fail_allocation_for_testing()) {
+        throw std::bad_alloc{};
+      }
       pool = std::make_shared<CpuWorkerPool>(resolve_cpu_threads(context.cpu_threads));
 #if defined(XTBLOOM_CPU_WORKER_TEARDOWN_TESTING)
       pool->set_force_background_claim_for_testing(true);
 #endif
+    }
+    if (should_fail_allocation_for_testing()) {
+      throw std::bad_alloc{};
     }
     auto cache = std::make_shared<Gfn1CpuExecutionCache>(pool);
     context.cpu_worker_pool = std::move(pool);
@@ -194,10 +204,16 @@ xtbloom_status_t ensure_gfn2_cpu_execution_cache(Context& context, std::string& 
   try {
     std::shared_ptr<CpuWorkerPool> pool = context.cpu_worker_pool;
     if (pool == nullptr) {
+      if (should_fail_allocation_for_testing()) {
+        throw std::bad_alloc{};
+      }
       pool = std::make_shared<CpuWorkerPool>(resolve_cpu_threads(context.cpu_threads));
 #if defined(XTBLOOM_CPU_WORKER_TEARDOWN_TESTING)
       pool->set_force_background_claim_for_testing(true);
 #endif
+    }
+    if (should_fail_allocation_for_testing()) {
+      throw std::bad_alloc{};
     }
     auto cache =
         std::make_shared<Gfn2CpuExecutionCache>(pool, context.cpu_isa, context.cpu_precision);

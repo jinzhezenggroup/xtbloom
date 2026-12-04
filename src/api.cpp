@@ -14,6 +14,7 @@
 
 #include "model/common/basis.hpp"
 #include "runtime/backend.hpp"
+#include "runtime/fault_injection.hpp"
 #include "runtime/gfn1_cpu_execution.hpp"
 #include "runtime/gfn2_cpu_execution.hpp"
 #if defined(XTBLOOM_PUBLIC_SCC_SNAPSHOT_TESTING)
@@ -456,7 +457,9 @@ xtbloom_status_t xtbloom_context_create(const xtbloom_context_options_t* options
       return fail(status, std::move(error));
     }
 
-    xtbloom_context_t* wrapper = new (std::nothrow) xtbloom_context_t{implementation};
+    xtbloom_context_t* wrapper = xtbloom::detail::should_fail_allocation_for_testing()
+                                     ? nullptr
+                                     : new (std::nothrow) xtbloom_context_t{implementation};
     if (wrapper == nullptr) {
       delete implementation;
       return fail(XTBLOOM_STATUS_ALLOCATION_FAILED, "failed to allocate a context handle");
@@ -611,11 +614,15 @@ xtbloom_status_t xtbloom_request_create(xtbloom_context_t* context, xtbloom_requ
   }
   try {
     xtbloom::detail::Request* implementation =
-        new (std::nothrow) xtbloom::detail::Request(*context->implementation);
+        xtbloom::detail::should_fail_allocation_for_testing()
+            ? nullptr
+            : new (std::nothrow) xtbloom::detail::Request(*context->implementation);
     if (implementation == nullptr) {
       return fail(XTBLOOM_STATUS_ALLOCATION_FAILED, "failed to allocate a request implementation");
     }
-    xtbloom_request_t* wrapper = new (std::nothrow) xtbloom_request_t{implementation};
+    xtbloom_request_t* wrapper = xtbloom::detail::should_fail_allocation_for_testing()
+                                     ? nullptr
+                                     : new (std::nothrow) xtbloom_request_t{implementation};
     if (wrapper == nullptr) {
       delete implementation;
       return fail(XTBLOOM_STATUS_ALLOCATION_FAILED, "failed to allocate a request handle");
@@ -1053,8 +1060,10 @@ xtbloom_status_t xtbloom_plan_create(xtbloom_context_t* context, const xtbloom_b
     return fail(XTBLOOM_STATUS_INVALID_ARGUMENT, "batch or compute options is NULL");
   }
   try {
-    std::unique_ptr<xtbloom::detail::ModelPlan> implementation(new (std::nothrow)
-                                                                   xtbloom::detail::ModelPlan{});
+    std::unique_ptr<xtbloom::detail::ModelPlan> implementation(
+        xtbloom::detail::should_fail_allocation_for_testing() ? nullptr
+                                                              : new (std::nothrow)
+                                                                    xtbloom::detail::ModelPlan{});
     if (implementation == nullptr) {
       return fail(XTBLOOM_STATUS_ALLOCATION_FAILED, "failed to allocate a plan implementation");
     }
@@ -1066,7 +1075,9 @@ xtbloom_status_t xtbloom_plan_create(xtbloom_context_t* context, const xtbloom_b
       return fail(status, std::move(error));
     }
 
-    xtbloom_plan_t* wrapper = new (std::nothrow) xtbloom_plan_t{implementation.get()};
+    xtbloom_plan_t* wrapper = xtbloom::detail::should_fail_allocation_for_testing()
+                                  ? nullptr
+                                  : new (std::nothrow) xtbloom_plan_t{implementation.get()};
     if (wrapper == nullptr) {
       implementation->destroy();
       return fail(XTBLOOM_STATUS_ALLOCATION_FAILED, "failed to allocate a plan handle");
@@ -1232,7 +1243,8 @@ namespace {
  */
 void* dlpack_export_block(std::size_t managed_size, std::size_t ndim) {
   const std::size_t shape_bytes = ndim * sizeof(std::int64_t);
-  if (shape_bytes > std::numeric_limits<std::size_t>::max() - managed_size) {
+  if (shape_bytes > std::numeric_limits<std::size_t>::max() - managed_size ||
+      xtbloom::detail::should_fail_allocation_for_testing()) {
     return nullptr;
   }
   return ::operator new(managed_size + shape_bytes, std::nothrow);
@@ -1443,11 +1455,13 @@ xtbloom_status_t xtbloom_result_owner_create(const xtbloom_result_owner_options_
                 "result owner options reserved field must be zero");
   }
   if (options->memory_space != XTBLOOM_MEMORY_HOST &&
-      options->memory_space != XTBLOOM_MEMORY_CUDA_DEVICE) {
-    return fail(XTBLOOM_STATUS_INVALID_ARGUMENT, "result owner uses an unsupported memory space");
+      options->memory_space != XTBLOOM_MEMORY_CUDA_DEVICE &&
+      options->memory_space != XTBLOOM_MEMORY_ROCM_DEVICE) {
+    return fail(XTBLOOM_STATUS_INVALID_ARGUMENT,
+                "result owner options contain an unknown memory_space value");
   }
   if ((options->memory_space == XTBLOOM_MEMORY_HOST && options->device_id != -1) ||
-      (options->memory_space == XTBLOOM_MEMORY_CUDA_DEVICE && options->device_id < 0)) {
+      (options->memory_space != XTBLOOM_MEMORY_HOST && options->device_id < 0)) {
     return fail(XTBLOOM_STATUS_INVALID_ARGUMENT,
                 "result owner device_id is inconsistent with its memory space");
   }
@@ -1456,6 +1470,10 @@ xtbloom_status_t xtbloom_result_owner_create(const xtbloom_result_owner_options_
   }
   if (options->size_bytes > std::numeric_limits<std::size_t>::max()) {
     return fail(XTBLOOM_STATUS_INVALID_ARGUMENT, "result owner arena size overflows size_t");
+  }
+  if (options->memory_space == XTBLOOM_MEMORY_ROCM_DEVICE) {
+    return fail(XTBLOOM_STATUS_NOT_SUPPORTED,
+                "the ROCm result-owner memory space is reserved but not implemented");
   }
 
   try {
@@ -1478,9 +1496,12 @@ xtbloom_status_t xtbloom_result_owner_create(const xtbloom_result_owner_options_
       return fail(status, std::move(error));
     }
 
-    xtbloom::detail::ResultOwner* implementation = new (std::nothrow)
-        xtbloom::detail::ResultOwner(options->memory_space, options->device_id,
-                                     static_cast<std::size_t>(options->size_bytes), data);
+    xtbloom::detail::ResultOwner* implementation =
+        xtbloom::detail::should_fail_allocation_for_testing()
+            ? nullptr
+            : new (std::nothrow)
+                  xtbloom::detail::ResultOwner(options->memory_space, options->device_id,
+                                               static_cast<std::size_t>(options->size_bytes), data);
     if (implementation == nullptr) {
       if (options->memory_space == XTBLOOM_MEMORY_HOST) {
         xtbloom::detail::free_host_result_arena(data);
@@ -1491,7 +1512,10 @@ xtbloom_status_t xtbloom_result_owner_create(const xtbloom_result_owner_options_
       }
       return fail(XTBLOOM_STATUS_ALLOCATION_FAILED, "failed to allocate a result owner handle");
     }
-    xtbloom_result_owner_t* wrapper = new (std::nothrow) xtbloom_result_owner_t{implementation};
+    xtbloom_result_owner_t* wrapper = xtbloom::detail::should_fail_allocation_for_testing()
+                                          ? nullptr
+                                          : new (std::nothrow)
+                                                xtbloom_result_owner_t{implementation};
     if (wrapper == nullptr) {
       implementation->release();
       return fail(XTBLOOM_STATUS_ALLOCATION_FAILED, "failed to allocate a result owner wrapper");

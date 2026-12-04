@@ -213,6 +213,21 @@ int test_owner_lifetime_and_failures() {
          "host arena rejects a non-sentinel device id");
   options.device_id = -1;
 
+  // Reserved ROCm memory space returns NOT_SUPPORTED; unknown tags return INVALID_ARGUMENT.
+  options.memory_space = XTBLOOM_MEMORY_ROCM_DEVICE;
+  options.device_id = 0;
+  owner = reinterpret_cast<xtbloom_result_owner_t*>(0x1);
+  status = xtbloom_result_owner_create(&options, &owner);
+  expect(status == XTBLOOM_STATUS_NOT_SUPPORTED && owner == NULL,
+         "reserved ROCm result-owner memory space returns NOT_SUPPORTED");
+  options.memory_space = static_cast<xtbloom_memory_space_t>(99);
+  owner = reinterpret_cast<xtbloom_result_owner_t*>(0x1);
+  status = xtbloom_result_owner_create(&options, &owner);
+  expect(status == XTBLOOM_STATUS_INVALID_ARGUMENT && owner == NULL,
+         "unknown result-owner memory space returns INVALID_ARGUMENT");
+  options.memory_space = XTBLOOM_MEMORY_HOST;
+  options.device_id = -1;
+
   owner = NULL;
   status = xtbloom_result_owner_create(&options, &owner);
   if (status != XTBLOOM_STATUS_SUCCESS || owner == NULL) {

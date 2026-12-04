@@ -302,6 +302,22 @@ After CUDA publication begins, a catastrophic device/runtime failure may have
 modified outputs and returns `XTBLOOM_STATUS_INTERNAL_ERROR` with a thread-local
 diagnostic from `xtbloom_get_last_error()`.
 
+### Capability probing and reserved tags
+
+Public entry points report backend and feature availability directly through
+`xtbloom_status_t` without mutating caller outputs:
+
+- `XTBLOOM_STATUS_INVALID_ARGUMENT` rejects unknown tag integers, malformed
+  extensible headers, non-zero reserved fields, or cross-backend buffer tags.
+- `XTBLOOM_STATUS_NOT_SUPPORTED` rejects reserved unimplemented backends or
+  memory spaces (`XTBLOOM_BACKEND_ROCM`, `XTBLOOM_MEMORY_ROCM_DEVICE`) and
+  unsupported entry points (`xtbloom_compute_enqueue` on CPU contexts) without
+  falling back to another backend.
+- `XTBLOOM_STATUS_NOT_IMPLEMENTED` rejects unimplemented model/feature
+  combinations on an active backend (such as GFN1 native 3D periodic cells).
+- `XTBLOOM_STATUS_BACKEND_UNAVAILABLE` reports that an implemented backend's
+  runtime provider or hardware device is absent on the current host.
+
 ## CUDA descriptors and streams
 
 Set `context_options.backend = XTBLOOM_BACKEND_CUDA` and optionally choose
