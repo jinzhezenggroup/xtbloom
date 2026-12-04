@@ -171,11 +171,14 @@ cudaError_t compose_gfn2_electronic_gradient_cuda(
   }
 
   const bool native_periodic = h0_input.native_periodic.plan_token != 0u;
+  const unsigned int system_blocks = static_cast<unsigned int>(integral_batch.batch_size);
   if (native_periodic) {
     /* H0's generic seed includes -W for the molecular route.  Native
      * periodic H0 intentionally defers that subtraction until after the
-     * stationary Hamiltonian reverse, matching the CPU accumulation order. */
-    clear_native_periodic_overlap_seed_kernel<<<blocks, kThreadsPerBlock, 0, stream>>>(
+     * stationary Hamiltonian reverse, matching the CPU accumulation order.
+     * Launch one block per system because the kernel indexes blockIdx.x as the
+     * system index. */
+    clear_native_periodic_overlap_seed_kernel<<<system_blocks, kThreadsPerBlock, 0, stream>>>(
         integral_batch, workspace.h0_success_mask, h0_output.overlap_adjoint);
     status = check_launch();
     if (status != cudaSuccess) {
@@ -202,7 +205,8 @@ cudaError_t compose_gfn2_electronic_gradient_cuda(
   }
 
   if (native_periodic) {
-    subtract_native_periodic_weighted_density_kernel<<<blocks, kThreadsPerBlock, 0, stream>>>(
+    subtract_native_periodic_weighted_density_kernel<<<system_blocks, kThreadsPerBlock, 0,
+                                                       stream>>>(
         integral_batch, workspace.hamiltonian_success_mask, h0_input.energy_weighted_density,
         hamiltonian_output.overlap_adjoint, diagnostics.hamiltonian_system_errors,
         diagnostics.hamiltonian_device_error, hamiltonian_workspace.sequence_active);
@@ -239,8 +243,10 @@ cudaError_t compose_gfn2_electronic_gradient_cuda(
   integral_input.coordination_numbers = h0_input.coordination_numbers;
   integral_input.coordination_elements = h0_input.coordination_elements;
   integral_input.h0_plan = h0_plan;
-  const Gfn2IntegralForceDeviceOutput integral_output{
-      h0_output.gradients, h0_output.gradient_elements, integral_batch.plan_token};
+  Gfn2IntegralForceDeviceOutput integral_output{h0_output.gradients, h0_output.gradient_elements,
+                                                integral_batch.plan_token};
+  integral_output.strain_derivatives = h0_output.strain_derivatives;
+  integral_output.strain_elements = h0_output.strain_elements;
   status = add_gfn2_integral_gradient_cuda(
       integral_batch, integral_activity, integral_input, integral_output, integral_workspace,
       diagnostics.integral_system_errors, diagnostics.integral_device_error, stream);

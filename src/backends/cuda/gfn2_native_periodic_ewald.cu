@@ -203,8 +203,15 @@ __device__ bool wsc_summary(const Gfn2NativePeriodicEwaldDeviceBatch& batch, std
       }
     }
   }
-  return isfinite(shape_sum) && isfinite(sum_gradient[0]) && isfinite(sum_gradient[1]) &&
-         isfinite(sum_gradient[2]);
+  bool finite = isfinite(shape_sum) && isfinite(sum_gradient[0]) && isfinite(sum_gradient[1]) &&
+                isfinite(sum_gradient[2]);
+  for (int index = 0; index < 9; ++index) {
+    if (!isfinite(sum_strain[index])) finite = false;
+  }
+  if (!finite) {
+    return fail_system(system_errors, system, DeviceError::kNonfiniteArithmetic);
+  }
+  return true;
 }
 
 __device__ bool wsc_image(const Gfn2NativePeriodicEwaldDeviceBatch& batch, std::int64_t system,
@@ -255,119 +262,6 @@ __device__ void direct_derivative(const double vector[3], double alpha, double r
   for (int axis = 0; axis < 3; ++axis) result[axis] = coefficient * vector[axis];
 }
 
-__device__ void direct_strain_term(const double vector[3], double alpha, double result[9]) {
-  double derivative[3]{};
-  direct_derivative(vector, alpha, derivative);
-  outer(derivative, vector, result);
-}
-
-__device__ double direct_value(const double rij[3], const Gfn2NativePeriodicEwaldDeviceBatch& batch,
-                               std::int64_t system, double alpha) {
-  double result = 0.0;
-  const std::int64_t begin = batch.direct_translation_offsets[system];
-  const std::int64_t end = batch.direct_translation_offsets[system + 1];
-  for (std::int64_t translation = begin; translation < end; ++translation) {
-    const auto& value = batch.direct_translations[translation];
-    const double vector[3] = {rij[0] - value.cartesian[0], rij[1] - value.cartesian[1],
-                              rij[2] - value.cartesian[2]};
-    result += direct_term(vector, alpha);
-  }
-  return result;
-}
-
-__device__ void direct_derivative_sum(const double rij[3],
-                                      const Gfn2NativePeriodicEwaldDeviceBatch& batch,
-                                      std::int64_t system, double alpha, double result[3]) {
-  result[0] = result[1] = result[2] = 0.0;
-  const std::int64_t begin = batch.direct_translation_offsets[system];
-  const std::int64_t end = batch.direct_translation_offsets[system + 1];
-  for (std::int64_t translation = begin; translation < end; ++translation) {
-    const auto& value = batch.direct_translations[translation];
-    const double vector[3] = {rij[0] - value.cartesian[0], rij[1] - value.cartesian[1],
-                              rij[2] - value.cartesian[2]};
-    double term[3]{};
-    direct_derivative(vector, alpha, term);
-    for (int axis = 0; axis < 3; ++axis) result[axis] += term[axis];
-  }
-}
-
-__device__ void direct_strain_sum(const double rij[3],
-                                  const Gfn2NativePeriodicEwaldDeviceBatch& batch,
-                                  std::int64_t system, double alpha, double result[9]) {
-  for (int index = 0; index < 9; ++index) result[index] = 0.0;
-  const std::int64_t begin = batch.direct_translation_offsets[system];
-  const std::int64_t end = batch.direct_translation_offsets[system + 1];
-  for (std::int64_t translation = begin; translation < end; ++translation) {
-    const auto& value = batch.direct_translations[translation];
-    const double vector[3] = {rij[0] - value.cartesian[0], rij[1] - value.cartesian[1],
-                              rij[2] - value.cartesian[2]};
-    double term[9]{};
-    direct_strain_term(vector, alpha, term);
-    for (int index = 0; index < 9; ++index) result[index] += term[index];
-  }
-}
-
-__device__ double reciprocal_value(const double rij[3],
-                                   const Gfn2NativePeriodicEwaldDeviceBatch& batch,
-                                   std::int64_t system, double alpha, double volume) {
-  double result = 0.0;
-  const double alpha_squared = alpha * alpha;
-  const std::int64_t begin = batch.reciprocal_translation_offsets[system];
-  const std::int64_t end = batch.reciprocal_translation_offsets[system + 1];
-  for (std::int64_t translation = begin; translation < end; ++translation) {
-    const auto& value = batch.reciprocal_translations[translation];
-    const double g[3] = {value.cartesian[0], value.cartesian[1], value.cartesian[2]};
-    const double g2 = squared_norm(g);
-    if (g2 < kBinary64Epsilon) continue;
-    result += 4.0 * kPi / volume * exp(-0.25 * g2 / alpha_squared) * cos(dot(rij, g)) / g2;
-  }
-  return result;
-}
-
-__device__ void reciprocal_derivative(const double rij[3],
-                                      const Gfn2NativePeriodicEwaldDeviceBatch& batch,
-                                      std::int64_t system, double alpha, double volume,
-                                      double result[3]) {
-  result[0] = result[1] = result[2] = 0.0;
-  const double alpha_squared = alpha * alpha;
-  const std::int64_t begin = batch.reciprocal_translation_offsets[system];
-  const std::int64_t end = batch.reciprocal_translation_offsets[system + 1];
-  for (std::int64_t translation = begin; translation < end; ++translation) {
-    const auto& value = batch.reciprocal_translations[translation];
-    const double g[3] = {value.cartesian[0], value.cartesian[1], value.cartesian[2]};
-    const double g2 = squared_norm(g);
-    if (g2 < kBinary64Epsilon) continue;
-    const double coefficient = 4.0 * kPi / volume * exp(-0.25 * g2 / alpha_squared) / g2;
-    const double factor = -sin(dot(rij, g)) * coefficient;
-    for (int axis = 0; axis < 3; ++axis) result[axis] += factor * g[axis];
-  }
-}
-
-__device__ void reciprocal_strain(const double rij[3],
-                                  const Gfn2NativePeriodicEwaldDeviceBatch& batch,
-                                  std::int64_t system, double alpha, double volume,
-                                  double result[9]) {
-  for (int index = 0; index < 9; ++index) result[index] = 0.0;
-  const double alpha_squared = alpha * alpha;
-  const std::int64_t begin = batch.reciprocal_translation_offsets[system];
-  const std::int64_t end = batch.reciprocal_translation_offsets[system + 1];
-  for (std::int64_t translation = begin; translation < end; ++translation) {
-    const auto& value = batch.reciprocal_translations[translation];
-    const double g[3] = {value.cartesian[0], value.cartesian[1], value.cartesian[2]};
-    const double g2 = squared_norm(g);
-    if (g2 < kBinary64Epsilon) continue;
-    const double exponential = 4.0 * kPi / volume * exp(-0.25 * g2 / alpha_squared) / g2;
-    const double cosine = cos(dot(rij, g)) * exponential;
-    for (int row = 0; row < 3; ++row) {
-      for (int column = 0; column < 3; ++column) {
-        const int index = row * 3 + column;
-        result[index] += cosine * g[row] * g[column] * (2.0 / g2 + 0.5 / alpha_squared);
-        if (index == 0 || index == 4 || index == 8) result[index] -= cosine;
-      }
-    }
-  }
-}
-
 __device__ double correction_value(const double vector[3], double gamma) {
   const double squared = squared_norm(vector);
   const double distance = sqrt(squared);
@@ -394,117 +288,195 @@ __device__ bool finite_vector(const double* values, std::int64_t count) {
   return true;
 }
 
-__device__ bool add_pair(const Gfn2NativePeriodicEwaldDeviceBatch& batch,
-                         const Gfn2NativePeriodicEwaldDeviceWorkspace& workspace,
-                         std::int64_t system, std::int64_t atom_begin, std::int64_t shell_begin,
-                         std::int64_t center, std::int64_t image, const double rij[3], double alpha,
-                         double volume, bool self, double* matrix, double* gradients,
-                         double* strain, std::uint32_t* system_errors) {
-  double minimum = 0.0;
-  double shape_sum = 0.0;
-  double reference[3]{};
-  double sum_gradient[3]{};
-  double sum_strain[9]{};
-  if (!wsc_summary(batch, system, rij, self, minimum, shape_sum, reference, sum_gradient,
-                   sum_strain, system_errors)) {
-    return false;
+constexpr int kEwaldThreadsPerBlock = 128;
+constexpr int kEwaldReduceStride = 13;
+
+__device__ void ewald_reduce_block(double* shared_reduce) {
+  const int tid = static_cast<int>(threadIdx.x);
+  __syncthreads();
+  for (int stride = kEwaldThreadsPerBlock / 2; stride > 0; stride >>= 1) {
+    if (tid < stride) {
+      double* dst = shared_reduce + tid * kEwaldReduceStride;
+      const double* src = shared_reduce + (tid + stride) * kEwaldReduceStride;
+      for (int k = 0; k < kEwaldReduceStride; ++k) dst[k] += src[k];
+    }
+    __syncthreads();
+  }
+}
+
+__device__ void direct_and_reciprocal_block(const double rij[3],
+                                            const Gfn2NativePeriodicEwaldDeviceBatch& batch,
+                                            std::int64_t system, double alpha, double volume,
+                                            double* shared_reduce, double& value_sum,
+                                            double d_sum[3], double strain_sum[9]) {
+  double local_value = 0.0;
+  double local_deriv[3] = {0.0, 0.0, 0.0};
+  double local_strain[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
+  const std::int64_t direct_begin = batch.direct_translation_offsets[system];
+  const std::int64_t direct_end = batch.direct_translation_offsets[system + 1];
+  for (std::int64_t translation = direct_begin + threadIdx.x; translation < direct_end;
+       translation += blockDim.x) {
+    const auto& value = batch.direct_translations[translation];
+    const double vector[3] = {rij[0] - value.cartesian[0], rij[1] - value.cartesian[1],
+                              rij[2] - value.cartesian[2]};
+    local_value += direct_term(vector, alpha);
+    double deriv[3]{};
+    direct_derivative(vector, alpha, deriv);
+    for (int axis = 0; axis < 3; ++axis) local_deriv[axis] += deriv[axis];
+    double s[9]{};
+    outer(deriv, vector, s);
+    for (int idx = 0; idx < 9; ++idx) local_strain[idx] += s[idx];
   }
 
-  const double base = direct_value(rij, batch, system, alpha) +
-                      reciprocal_value(rij, batch, system, alpha, volume) -
-                      (self ? 2.0 * alpha / kSqrtPi : 0.0);
-  double d_direct[3]{};
-  double d_reciprocal[3]{};
-  double d_strain_direct[9]{};
-  double d_strain_reciprocal[9]{};
-  direct_derivative_sum(rij, batch, system, alpha, d_direct);
-  reciprocal_derivative(rij, batch, system, alpha, volume, d_reciprocal);
-  direct_strain_sum(rij, batch, system, alpha, d_strain_direct);
-  reciprocal_strain(rij, batch, system, alpha, volume, d_strain_reciprocal);
-
-  const std::int64_t center_shell_begin = batch.atom_shell_offsets[atom_begin + center];
-  const std::int64_t center_shell_end = batch.atom_shell_offsets[atom_begin + center + 1];
-  const std::int64_t image_shell_begin = batch.atom_shell_offsets[atom_begin + image];
-  const std::int64_t image_shell_end = batch.atom_shell_offsets[atom_begin + image + 1];
-  const std::int64_t local_shell_count =
-      batch.batch_shell_offsets[system + 1] - batch.batch_shell_offsets[system];
-  const std::int64_t matrix_begin = batch.matrix_offsets[system];
-
-  const std::int64_t translation_begin = batch.direct_translation_offsets[system];
-  const std::int64_t translation_end = batch.direct_translation_offsets[system + 1];
-  for (std::int64_t translation = translation_begin; translation < translation_end; ++translation) {
-    double vector[3]{};
-    double weight = 0.0;
-    double weight_gradient[3]{};
-    double weight_strain[9]{};
-    if (!wsc_image(batch, system, rij, self, translation, minimum, shape_sum, reference,
-                   sum_gradient, sum_strain, vector, weight, weight_gradient, weight_strain)) {
-      continue;
+  const double alpha_squared = alpha * alpha;
+  const std::int64_t recip_begin = batch.reciprocal_translation_offsets[system];
+  const std::int64_t recip_end = batch.reciprocal_translation_offsets[system + 1];
+  for (std::int64_t translation = recip_begin + threadIdx.x; translation < recip_end;
+       translation += blockDim.x) {
+    const auto& value = batch.reciprocal_translations[translation];
+    const double g[3] = {value.cartesian[0], value.cartesian[1], value.cartesian[2]};
+    const double g2 = squared_norm(g);
+    if (g2 < kBinary64Epsilon) continue;
+    const double exponential = 4.0 * kPi / volume * exp(-0.25 * g2 / alpha_squared) / g2;
+    const double phase = dot(rij, g);
+    const double cosine = cos(phase) * exponential;
+    const double sine = sin(phase) * exponential;
+    local_value += cosine;
+    for (int axis = 0; axis < 3; ++axis) local_deriv[axis] -= sine * g[axis];
+    const double coeff = 2.0 / g2 + 0.5 / alpha_squared;
+    for (int row = 0; row < 3; ++row) {
+      for (int column = 0; column < 3; ++column) {
+        const int idx = row * 3 + column;
+        local_strain[idx] += cosine * g[row] * g[column] * coeff;
+        if (row == column) local_strain[idx] -= cosine;
+      }
     }
-    if (!(weight > 0.0)) continue;
-    double image_correction_derivative[3]{};
-    for (std::int64_t shell_i = center_shell_begin; shell_i < center_shell_end; ++shell_i) {
-      const std::int64_t shell_j_begin = self ? center_shell_begin : image_shell_begin;
-      const std::int64_t shell_j_end = self ? shell_i + 1 : image_shell_end;
-      for (std::int64_t shell_j = shell_j_begin; shell_j < shell_j_end; ++shell_j) {
-        const double gamma = 0.5 * (batch.shell_hardness[shell_i] + batch.shell_hardness[shell_j]);
-        const double correction = correction_value(vector, gamma);
-        const double value = self ? (base + correction + gamma) : (base + correction);
-        const std::int64_t local_i = shell_i - batch.batch_shell_offsets[system];
-        const std::int64_t local_j = shell_j - batch.batch_shell_offsets[system];
-        const std::int64_t ij = matrix_begin + local_i * local_shell_count + local_j;
-        matrix[ij] += self ? weight * value : weight * value;
-        if (self && local_i != local_j) {
-          const std::int64_t ji = matrix_begin + local_j * local_shell_count + local_i;
-          matrix[ji] += weight * value;
-        } else if (!self) {
-          const std::int64_t ji = matrix_begin + local_j * local_shell_count + local_i;
-          matrix[ji] += weight * value;
-        }
+  }
 
-        if (!self) {
-          correction_derivative(vector, gamma, image_correction_derivative);
-          double derivative[3]{};
-          double derivative_strain[9]{};
-          for (int axis = 0; axis < 3; ++axis) {
-            derivative[axis] =
-                weight * (d_direct[axis] + d_reciprocal[axis] + image_correction_derivative[axis]) +
-                weight_gradient[axis] * correction;
-          }
-          double correction_strain[9]{};
-          outer(image_correction_derivative, vector, correction_strain);
-          for (int index = 0; index < 9; ++index) {
-            derivative_strain[index] =
-                weight * (d_strain_direct[index] + d_strain_reciprocal[index] +
-                          correction_strain[index]) +
-                weight_strain[index] * correction;
-          }
-          const double factor = batch.shell_charges[shell_i] * batch.shell_charges[shell_j];
-          for (int axis = 0; axis < 3; ++axis) {
-            gradients[(atom_begin + center) * 3 + axis] += factor * derivative[axis];
-            gradients[(atom_begin + image) * 3 + axis] -= factor * derivative[axis];
-          }
-          for (int index = 0; index < 9; ++index)
-            strain[system * 9 + index] += factor * derivative_strain[index];
-        } else {
-          double correction_derivative_self[3]{};
-          correction_derivative(vector, gamma, correction_derivative_self);
-          double correction_strain[9]{};
-          outer(correction_derivative_self, vector, correction_strain);
-          const double factor =
-              shell_i == shell_j ? 0.5 * batch.shell_charges[shell_i] * batch.shell_charges[shell_i]
-                                 : batch.shell_charges[shell_i] * batch.shell_charges[shell_j];
-          for (int index = 0; index < 9; ++index) {
-            strain[system * 9 + index] +=
-                factor * (weight * (d_strain_direct[index] + d_strain_reciprocal[index] +
-                                    correction_strain[index]) +
-                          weight_strain[index] * correction);
+  double* slot = shared_reduce + static_cast<int>(threadIdx.x) * kEwaldReduceStride;
+  slot[0] = local_value;
+  for (int axis = 0; axis < 3; ++axis) slot[1 + axis] = local_deriv[axis];
+  for (int idx = 0; idx < 9; ++idx) slot[4 + idx] = local_strain[idx];
+  ewald_reduce_block(shared_reduce);
+
+  value_sum = shared_reduce[0];
+  for (int axis = 0; axis < 3; ++axis) d_sum[axis] = shared_reduce[1 + axis];
+  for (int idx = 0; idx < 9; ++idx) strain_sum[idx] = shared_reduce[4 + idx];
+  __syncthreads();
+}
+
+__device__ bool add_pair_block(const Gfn2NativePeriodicEwaldDeviceBatch& batch,
+                               const Gfn2NativePeriodicEwaldDeviceWorkspace& workspace,
+                               std::int64_t system, std::int64_t atom_begin,
+                               std::int64_t shell_begin, std::int64_t center, std::int64_t image,
+                               const double rij[3], double alpha, double volume, bool self,
+                               double* matrix, double* gradients, double* strain,
+                               std::uint32_t* system_errors, double* shared_reduce,
+                               int* shared_pair_ok) {
+  double value_sum = 0.0;
+  double d_sum[3]{};
+  double strain_sum[9]{};
+  direct_and_reciprocal_block(rij, batch, system, alpha, volume, shared_reduce, value_sum, d_sum,
+                              strain_sum);
+  if (threadIdx.x == 0) {
+    *shared_pair_ok = 1;
+    double minimum = 0.0;
+    double shape_sum = 0.0;
+    double reference[3]{};
+    double sum_gradient[3]{};
+    double sum_strain[9]{};
+    if (!wsc_summary(batch, system, rij, self, minimum, shape_sum, reference, sum_gradient,
+                     sum_strain, system_errors)) {
+      *shared_pair_ok = 0;
+    } else {
+      const double base = value_sum - (self ? 2.0 * alpha / kSqrtPi : 0.0);
+      const std::int64_t center_shell_begin = batch.atom_shell_offsets[atom_begin + center];
+      const std::int64_t center_shell_end = batch.atom_shell_offsets[atom_begin + center + 1];
+      const std::int64_t image_shell_begin = batch.atom_shell_offsets[atom_begin + image];
+      const std::int64_t image_shell_end = batch.atom_shell_offsets[atom_begin + image + 1];
+      const std::int64_t local_shell_count =
+          batch.batch_shell_offsets[system + 1] - batch.batch_shell_offsets[system];
+      const std::int64_t matrix_begin = batch.matrix_offsets[system];
+      const std::int64_t translation_begin = batch.direct_translation_offsets[system];
+      const std::int64_t translation_end = batch.direct_translation_offsets[system + 1];
+      for (std::int64_t translation = translation_begin; translation < translation_end;
+           ++translation) {
+        double vector[3]{};
+        double weight = 0.0;
+        double weight_gradient[3]{};
+        double weight_strain[9]{};
+        if (!wsc_image(batch, system, rij, self, translation, minimum, shape_sum, reference,
+                       sum_gradient, sum_strain, vector, weight, weight_gradient, weight_strain)) {
+          continue;
+        }
+        if (!(weight > 0.0)) continue;
+        double image_correction_derivative[3]{};
+        for (std::int64_t shell_i = center_shell_begin; shell_i < center_shell_end; ++shell_i) {
+          const std::int64_t shell_j_begin = self ? center_shell_begin : image_shell_begin;
+          const std::int64_t shell_j_end = self ? shell_i + 1 : image_shell_end;
+          for (std::int64_t shell_j = shell_j_begin; shell_j < shell_j_end; ++shell_j) {
+            const double gamma =
+                0.5 * (batch.shell_hardness[shell_i] + batch.shell_hardness[shell_j]);
+            const double correction = correction_value(vector, gamma);
+            const double value = self ? (base + correction + gamma) : (base + correction);
+            const std::int64_t local_i = shell_i - batch.batch_shell_offsets[system];
+            const std::int64_t local_j = shell_j - batch.batch_shell_offsets[system];
+            const std::int64_t ij = matrix_begin + local_i * local_shell_count + local_j;
+            matrix[ij] += weight * value;
+            if (self && local_i != local_j) {
+              const std::int64_t ji = matrix_begin + local_j * local_shell_count + local_i;
+              matrix[ji] += weight * value;
+            } else if (!self) {
+              const std::int64_t ji = matrix_begin + local_j * local_shell_count + local_i;
+              matrix[ji] += weight * value;
+            }
+
+            if (!self) {
+              correction_derivative(vector, gamma, image_correction_derivative);
+              double derivative[3]{};
+              double derivative_strain[9]{};
+              for (int axis = 0; axis < 3; ++axis) {
+                derivative[axis] = weight * (d_sum[axis] + image_correction_derivative[axis]) +
+                                   weight_gradient[axis] * correction;
+              }
+              double correction_strain[9]{};
+              outer(image_correction_derivative, vector, correction_strain);
+              for (int index = 0; index < 9; ++index) {
+                derivative_strain[index] = weight * (strain_sum[index] + correction_strain[index]) +
+                                           weight_strain[index] * correction;
+              }
+              const double factor = batch.shell_charges[shell_i] * batch.shell_charges[shell_j];
+              for (int axis = 0; axis < 3; ++axis) {
+                gradients[(atom_begin + center) * 3 + axis] += factor * derivative[axis];
+                gradients[(atom_begin + image) * 3 + axis] -= factor * derivative[axis];
+              }
+              for (int index = 0; index < 9; ++index)
+                strain[system * 9 + index] += factor * derivative_strain[index];
+            } else {
+              double correction_derivative_self[3]{};
+              correction_derivative(vector, gamma, correction_derivative_self);
+              double correction_strain[9]{};
+              outer(correction_derivative_self, vector, correction_strain);
+              const double factor =
+                  shell_i == shell_j
+                      ? 0.5 * batch.shell_charges[shell_i] * batch.shell_charges[shell_i]
+                      : batch.shell_charges[shell_i] * batch.shell_charges[shell_j];
+              for (int index = 0; index < 9; ++index) {
+                strain[system * 9 + index] +=
+                    factor * (weight * (strain_sum[index] + correction_strain[index]) +
+                              weight_strain[index] * correction);
+              }
+            }
           }
         }
       }
     }
   }
-  return true;
+  __syncthreads();
+  const int pair_ok = *shared_pair_ok;
+  __syncthreads();
+  return pair_ok != 0;
 }
 
 __global__ void native_periodic_ewald_kernel(Gfn2NativePeriodicEwaldDeviceBatch batch,
@@ -513,111 +485,150 @@ __global__ void native_periodic_ewald_kernel(Gfn2NativePeriodicEwaldDeviceBatch 
                                              double* energies, double* gradients, double* strain,
                                              std::uint32_t* system_errors,
                                              std::uint32_t* device_error) {
-  if (threadIdx.x != 0) return;
   const std::int64_t system = static_cast<std::int64_t>(blockIdx.x);
   if (system >= batch.topology.batch_size) return;
   if (batch.active_mask != nullptr && batch.active_mask[system] == 0u) return;
 
-  const std::int64_t atom_begin = batch.topology.atom_offsets[system];
-  const std::int64_t atom_end = batch.topology.atom_offsets[system + 1];
-  const std::int64_t shell_begin = batch.batch_shell_offsets[system];
-  const std::int64_t shell_end = batch.batch_shell_offsets[system + 1];
-  const std::int64_t matrix_begin = batch.matrix_offsets[system];
-  const std::int64_t matrix_end = batch.matrix_offsets[system + 1];
-  const std::int64_t shell_count = shell_end - shell_begin;
-  const std::int64_t direct_begin = batch.direct_translation_offsets[system];
-  const std::int64_t direct_end = batch.direct_translation_offsets[system + 1];
-  const std::int64_t reciprocal_begin = batch.reciprocal_translation_offsets[system];
-  const std::int64_t reciprocal_end = batch.reciprocal_translation_offsets[system + 1];
-  const std::int64_t total_shells = batch.shell_hardness_elements;
-  const std::int64_t total_matrix_elements = batch.matrix_elements;
-  if (atom_begin < 0 || atom_begin > atom_end || atom_end > batch.topology.total_atoms ||
-      batch.topology.atom_offsets[0] != 0 ||
-      batch.topology.atom_offsets[batch.topology.batch_size] != batch.topology.total_atoms ||
-      batch.batch_shell_offsets[0] != 0 ||
-      batch.batch_shell_offsets[batch.topology.batch_size] != total_shells ||
-      batch.matrix_offsets[0] != 0 ||
-      batch.matrix_offsets[batch.topology.batch_size] != total_matrix_elements ||
-      batch.direct_translation_offsets[0] != 0 ||
-      batch.direct_translation_offsets[batch.topology.batch_size] !=
-          batch.direct_translation_elements ||
-      batch.reciprocal_translation_offsets[0] != 0 ||
-      batch.reciprocal_translation_offsets[batch.topology.batch_size] !=
-          batch.reciprocal_translation_elements ||
-      shell_begin < 0 || shell_begin > shell_end || shell_end > batch.shell_hardness_elements ||
-      matrix_begin < 0 || matrix_begin > matrix_end ||
-      matrix_end > batch.matrix_offsets[batch.topology.batch_size] || direct_begin < 0 ||
-      direct_begin > direct_end || direct_end > batch.direct_translation_elements ||
-      reciprocal_begin < 0 || reciprocal_begin > reciprocal_end ||
-      reciprocal_end > batch.reciprocal_translation_elements || shell_count <= 0 ||
-      shell_count > kMaxInt64 / shell_count ||
-      matrix_end != matrix_begin + shell_count * shell_count ||
-      batch.topology.periodic_axes[system] != XTBLOOM_PERIODIC_AXES_XYZ) {
-    record_system_error(system_errors, system, DeviceError::kInvalidOffsets);
-    record_device_error(device_error, DeviceError::kInvalidTopology);
-    return;
-  }
-  for (std::int64_t atom = atom_begin; atom < atom_end; ++atom) {
-    const std::int64_t first = batch.atom_shell_offsets[atom];
-    const std::int64_t last = batch.atom_shell_offsets[atom + 1];
-    if (first < shell_begin || first > last || last > shell_end) {
+  __shared__ double shared_reduce[kEwaldThreadsPerBlock * kEwaldReduceStride];
+  __shared__ int shared_ok;
+  __shared__ int shared_pair_ok;
+  __shared__ std::int64_t shared_atom_begin;
+  __shared__ std::int64_t shared_atom_end;
+  __shared__ std::int64_t shared_shell_begin;
+  __shared__ double shared_alpha;
+  __shared__ double shared_volume;
+
+  const bool leader = threadIdx.x == 0;
+  std::int64_t shell_end = 0;
+  std::int64_t matrix_begin = 0;
+  std::int64_t matrix_end = 0;
+  std::int64_t shell_count = 0;
+  if (leader) {
+    shared_ok = 1;
+    const std::int64_t atom_begin = batch.topology.atom_offsets[system];
+    const std::int64_t atom_end = batch.topology.atom_offsets[system + 1];
+    const std::int64_t shell_begin = batch.batch_shell_offsets[system];
+    shell_end = batch.batch_shell_offsets[system + 1];
+    matrix_begin = batch.matrix_offsets[system];
+    matrix_end = batch.matrix_offsets[system + 1];
+    shell_count = shell_end - shell_begin;
+    const std::int64_t direct_begin = batch.direct_translation_offsets[system];
+    const std::int64_t direct_end = batch.direct_translation_offsets[system + 1];
+    const std::int64_t reciprocal_begin = batch.reciprocal_translation_offsets[system];
+    const std::int64_t reciprocal_end = batch.reciprocal_translation_offsets[system + 1];
+    const std::int64_t total_shells = batch.shell_hardness_elements;
+    const std::int64_t total_matrix_elements = batch.matrix_elements;
+    if (atom_begin < 0 || atom_begin > atom_end || atom_end > batch.topology.total_atoms ||
+        batch.topology.atom_offsets[0] != 0 ||
+        batch.topology.atom_offsets[batch.topology.batch_size] != batch.topology.total_atoms ||
+        batch.batch_shell_offsets[0] != 0 ||
+        batch.batch_shell_offsets[batch.topology.batch_size] != total_shells ||
+        batch.matrix_offsets[0] != 0 ||
+        batch.matrix_offsets[batch.topology.batch_size] != total_matrix_elements ||
+        batch.direct_translation_offsets[0] != 0 ||
+        batch.direct_translation_offsets[batch.topology.batch_size] !=
+            batch.direct_translation_elements ||
+        batch.reciprocal_translation_offsets[0] != 0 ||
+        batch.reciprocal_translation_offsets[batch.topology.batch_size] !=
+            batch.reciprocal_translation_elements ||
+        shell_begin < 0 || shell_begin > shell_end || shell_end > batch.shell_hardness_elements ||
+        matrix_begin < 0 || matrix_begin > matrix_end ||
+        matrix_end > batch.matrix_offsets[batch.topology.batch_size] || direct_begin < 0 ||
+        direct_begin > direct_end || direct_end > batch.direct_translation_elements ||
+        reciprocal_begin < 0 || reciprocal_begin > reciprocal_end ||
+        reciprocal_end > batch.reciprocal_translation_elements || shell_count <= 0 ||
+        shell_count > kMaxInt64 / shell_count ||
+        matrix_end != matrix_begin + shell_count * shell_count ||
+        batch.topology.periodic_axes[system] != XTBLOOM_PERIODIC_AXES_XYZ) {
       record_system_error(system_errors, system, DeviceError::kInvalidOffsets);
       record_device_error(device_error, DeviceError::kInvalidTopology);
-      return;
+      shared_ok = 0;
+    }
+    for (std::int64_t atom = atom_begin; shared_ok && atom < atom_end; ++atom) {
+      const std::int64_t first = batch.atom_shell_offsets[atom];
+      const std::int64_t last = batch.atom_shell_offsets[atom + 1];
+      if (first < shell_begin || first > last || last > shell_end) {
+        record_system_error(system_errors, system, DeviceError::kInvalidOffsets);
+        record_device_error(device_error, DeviceError::kInvalidTopology);
+        shared_ok = 0;
+      }
+    }
+    if (shared_ok && (batch.atom_shell_offsets[atom_begin] != shell_begin ||
+                      batch.atom_shell_offsets[atom_end] != shell_end)) {
+      record_system_error(system_errors, system, DeviceError::kInvalidOffsets);
+      record_device_error(device_error, DeviceError::kInvalidTopology);
+      shared_ok = 0;
+    }
+
+    const double alpha = shared_ok ? batch.alphas[system] : 0.0;
+    if (shared_ok && (!(alpha > 0.0) || !isfinite(alpha))) {
+      record_system_error(system_errors, system, DeviceError::kInvalidAlpha);
+      shared_ok = 0;
+    }
+    double volume = 0.0;
+    if (shared_ok) {
+      const double* const cell = batch.topology.cell_matrices + system * 9;
+      volume = cell[0] * (cell[4] * cell[8] - cell[5] * cell[7]) -
+               cell[1] * (cell[3] * cell[8] - cell[5] * cell[6]) +
+               cell[2] * (cell[3] * cell[7] - cell[4] * cell[6]);
+      if (!(volume > 0.0) || !isfinite(volume)) {
+        record_system_error(system_errors, system, DeviceError::kInvalidTopology);
+        record_device_error(device_error, DeviceError::kInvalidTopology);
+        shared_ok = 0;
+      }
+    }
+
+    for (std::int64_t atom = atom_begin; shared_ok && atom < atom_end; ++atom) {
+      const double* position = batch.positions + atom * 3;
+      double* wrapped = workspace.wrapped_positions + atom * 3;
+      if (!finite_vector(position, 3) ||
+          !wrap_periodic_position(batch.topology, system, position, wrapped)) {
+        record_system_error(system_errors, system, DeviceError::kNonfinitePosition);
+        shared_ok = 0;
+      }
+    }
+    for (std::int64_t shell = shell_begin; shared_ok && shell < shell_end; ++shell) {
+      if (!(batch.shell_hardness[shell] > 0.0) || !isfinite(batch.shell_hardness[shell]) ||
+          !isfinite(batch.shell_charges[shell])) {
+        record_system_error(system_errors, system,
+                            !isfinite(batch.shell_charges[shell]) ? DeviceError::kNonfiniteCharge
+                                                                  : DeviceError::kInvalidHardness);
+        shared_ok = 0;
+      }
+    }
+
+    if (shared_ok) {
+      shared_atom_begin = atom_begin;
+      shared_atom_end = atom_end;
+      shared_shell_begin = shell_begin;
+      shared_alpha = alpha;
+      shared_volume = volume;
+      double* const matrix = workspace.matrix;
+      double* const potential = workspace.shell_potentials;
+      double* const energy = workspace.energies;
+      double* const gradient = workspace.gradients;
+      double* const system_strain = workspace.strain + system * 9;
+      for (std::int64_t index = matrix_begin; index < matrix_end; ++index) matrix[index] = 0.0;
+      for (std::int64_t shell = shell_begin; shell < shell_end; ++shell) potential[shell] = 0.0;
+      energy[system] = 0.0;
+      for (std::int64_t atom = atom_begin; atom < atom_end; ++atom)
+        for (int axis = 0; axis < 3; ++axis) gradient[atom * 3 + axis] = 0.0;
+      for (int index = 0; index < 9; ++index) system_strain[index] = 0.0;
     }
   }
-  if (batch.atom_shell_offsets[atom_begin] != shell_begin ||
-      batch.atom_shell_offsets[atom_end] != shell_end) {
-    record_system_error(system_errors, system, DeviceError::kInvalidOffsets);
-    record_device_error(device_error, DeviceError::kInvalidTopology);
-    return;
-  }
+  __syncthreads();
+  if (!shared_ok) return;
 
-  const double alpha = batch.alphas[system];
-  if (!(alpha > 0.0) || !isfinite(alpha)) {
-    record_system_error(system_errors, system, DeviceError::kInvalidAlpha);
-    return;
-  }
-  const double* const cell = batch.topology.cell_matrices + system * 9;
-  const double volume = cell[0] * (cell[4] * cell[8] - cell[5] * cell[7]) -
-                        cell[1] * (cell[3] * cell[8] - cell[5] * cell[6]) +
-                        cell[2] * (cell[3] * cell[7] - cell[4] * cell[6]);
-  if (!(volume > 0.0) || !isfinite(volume)) {
-    record_system_error(system_errors, system, DeviceError::kInvalidTopology);
-    record_device_error(device_error, DeviceError::kInvalidTopology);
-    return;
-  }
-
-  for (std::int64_t atom = atom_begin; atom < atom_end; ++atom) {
-    const double* position = batch.positions + atom * 3;
-    double* wrapped = workspace.wrapped_positions + atom * 3;
-    if (!finite_vector(position, 3) ||
-        !wrap_periodic_position(batch.topology, system, position, wrapped)) {
-      record_system_error(system_errors, system, DeviceError::kNonfinitePosition);
-      return;
-    }
-  }
-  for (std::int64_t shell = shell_begin; shell < shell_end; ++shell) {
-    if (!(batch.shell_hardness[shell] > 0.0) || !isfinite(batch.shell_hardness[shell]) ||
-        !isfinite(batch.shell_charges[shell])) {
-      record_system_error(system_errors, system,
-                          !isfinite(batch.shell_charges[shell]) ? DeviceError::kNonfiniteCharge
-                                                                : DeviceError::kInvalidHardness);
-      return;
-    }
-  }
-
+  const std::int64_t atom_begin = shared_atom_begin;
+  const std::int64_t atom_end = shared_atom_end;
+  const std::int64_t shell_begin = shared_shell_begin;
+  const double alpha = shared_alpha;
+  const double volume = shared_volume;
   double* const matrix = workspace.matrix;
   double* const potential = workspace.shell_potentials;
   double* const energy = workspace.energies;
   double* const gradient = workspace.gradients;
   double* const system_strain = workspace.strain + system * 9;
-  for (std::int64_t index = matrix_begin; index < matrix_end; ++index) matrix[index] = 0.0;
-  for (std::int64_t shell = shell_begin; shell < shell_end; ++shell) potential[shell] = 0.0;
-  energy[system] = 0.0;
-  for (std::int64_t atom = atom_begin; atom < atom_end; ++atom)
-    for (int axis = 0; axis < 3; ++axis) gradient[atom * 3 + axis] = 0.0;
-  for (int index = 0; index < 9; ++index) system_strain[index] = 0.0;
 
   for (std::int64_t center = 0; center < atom_end - atom_begin; ++center) {
     for (std::int64_t image = 0; image < center; ++image) {
@@ -626,15 +637,19 @@ __global__ void native_periodic_ewald_kernel(Gfn2NativePeriodicEwaldDeviceBatch 
       const double rij[3] = {center_position[0] - image_position[0],
                              center_position[1] - image_position[1],
                              center_position[2] - image_position[2]};
-      if (!add_pair(batch, workspace, system, atom_begin, shell_begin, center, image, rij, alpha,
-                    volume, false, matrix, gradient, workspace.strain, system_errors))
+      if (!add_pair_block(batch, workspace, system, atom_begin, shell_begin, center, image, rij,
+                          alpha, volume, false, matrix, gradient, workspace.strain, system_errors,
+                          shared_reduce, &shared_pair_ok))
         return;
     }
     const double zero[3] = {0.0, 0.0, 0.0};
-    if (!add_pair(batch, workspace, system, atom_begin, shell_begin, center, center, zero, alpha,
-                  volume, true, matrix, gradient, workspace.strain, system_errors))
+    if (!add_pair_block(batch, workspace, system, atom_begin, shell_begin, center, center, zero,
+                        alpha, volume, true, matrix, gradient, workspace.strain, system_errors,
+                        shared_reduce, &shared_pair_ok))
       return;
   }
+
+  if (!leader) return;
 
   double total_charge = 0.0;
   for (std::int64_t shell = shell_begin; shell < shell_end; ++shell)
@@ -826,7 +841,8 @@ cudaError_t evaluate_gfn2_native_periodic_ewald_cuda(
       if (overlaps(ranges[read], output)) return cudaErrorInvalidValue;
   }
 
-  native_periodic_ewald_kernel<<<static_cast<unsigned int>(topology.batch_size), 1, 0, stream>>>(
+  native_periodic_ewald_kernel<<<static_cast<unsigned int>(topology.batch_size),
+                                 kEwaldThreadsPerBlock, 0, stream>>>(
       batch, workspace, coulomb_matrix, shell_potentials, energies, gradients, strain,
       system_errors, device_error);
   return cudaGetLastError();

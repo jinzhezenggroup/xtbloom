@@ -256,6 +256,9 @@ __global__ void zero_force_intermediates_kernel(
       }
     }
   }
+  if (intermediates.strain_derivatives != nullptr && threadIdx.x < 9) {
+    intermediates.strain_derivatives[system * 9 + threadIdx.x] = 0.0;
+  }
 }
 
 __global__ void add_external_energy_geometry_gradient_kernel(
@@ -539,6 +542,21 @@ __global__ void publish_execution_results_kernel(
       results.forces.point_forces[coordinate] = intermediates.forces.point_forces[coordinate];
     }
   }
+  if (results.strain_derivatives != nullptr && threadIdx.x == 0) {
+    /* Match CPU gfn2_cpu_execution.cpp: publish the symmetric infinitesimal
+     * strain tensor by averaging transposed shear pairs at the publication
+     * boundary to remove summation-order skew between real/reciprocal terms. */
+    const double* const raw = intermediates.strain_derivatives + system * 9;
+    double* const published = results.strain_derivatives + system * 9;
+    for (int row = 0; row < 3; ++row) {
+      published[3 * row + row] = raw[3 * row + row];
+      for (int column = row + 1; column < 3; ++column) {
+        const double symmetric = 0.5 * (raw[3 * row + column] + raw[3 * column + row]);
+        published[3 * row + column] = symmetric;
+        published[3 * column + row] = symmetric;
+      }
+    }
+  }
 }
 
 bool force_component_enabled(const Gfn2ForceCompositionDeviceBatch& batch,
@@ -664,6 +682,46 @@ cudaError_t validate_force_binding(const Gfn2EnergyForceExecutionDevicePlan& pla
   const bool external_energy_enabled = plan.external_energy_model.plan_token != 0u;
   const bool physics_masks_valid = validate_restricted_physics_masks(plan);
   const bool native_h0_periodic = input.h0.native_periodic.plan_token != 0u;
+  const bool native_periodic_force =
+      plan.classical_plan.native_short_range_batch.topology.plan_token != 0u;
+  const bool strain_enabled =
+      results.strain_derivatives != nullptr || results.strain_elements != 0 ||
+      intermediates.strain_derivatives != nullptr || intermediates.strain_elements != 0 ||
+      workspace.coordination_strain_scratch != nullptr ||
+      workspace.coordination_strain_elements != 0;
+  std::int64_t strain_elements = 0;
+  if (strain_enabled) {
+    AddressRange result_strain_range;
+    AddressRange intermediate_strain_range;
+    AddressRange coordination_strain_range;
+    if (!native_periodic_force || !checked_product(batch_size, 9, &strain_elements) ||
+        results.strain_derivatives == nullptr || results.strain_elements != strain_elements ||
+        intermediates.strain_derivatives == nullptr ||
+        intermediates.strain_elements != strain_elements ||
+        workspace.coordination_strain_scratch == nullptr ||
+        workspace.coordination_strain_elements < strain_elements ||
+        intermediates.h0.strain_derivatives != intermediates.strain_derivatives ||
+        intermediates.h0.strain_elements != strain_elements ||
+        intermediates.classical.strain_derivatives != intermediates.strain_derivatives ||
+        intermediates.classical.strain_elements != strain_elements ||
+        reinterpret_cast<std::uintptr_t>(results.strain_derivatives) % alignof(double) != 0u ||
+        reinterpret_cast<std::uintptr_t>(intermediates.strain_derivatives) % alignof(double) !=
+            0u ||
+        reinterpret_cast<std::uintptr_t>(workspace.coordination_strain_scratch) % alignof(double) !=
+            0u ||
+        !make_address_range(results.strain_derivatives, strain_elements, sizeof(double),
+                            &result_strain_range) ||
+        !make_address_range(intermediates.strain_derivatives, strain_elements, sizeof(double),
+                            &intermediate_strain_range) ||
+        !make_address_range(workspace.coordination_strain_scratch,
+                            workspace.coordination_strain_elements, sizeof(double),
+                            &coordination_strain_range) ||
+        ranges_overlap(result_strain_range, intermediate_strain_range) ||
+        ranges_overlap(result_strain_range, coordination_strain_range) ||
+        ranges_overlap(intermediate_strain_range, coordination_strain_range)) {
+      return cudaErrorInvalidValue;
+    }
+  }
   if (!physics_masks_valid || input.plan_token != token || results.plan_token != token ||
       intermediates.plan_token != token || workspace.plan_token != token ||
       diagnostics.plan_token != token ||
@@ -1635,7 +1693,8 @@ static cudaError_t execute_energy_force_impl(
         intermediates.h0.coordination_adjoint, intermediates.h0.gradients,
         workspace.classical.gradient_scratch, gradient_elements,
         workspace.classical.sequence_active, diagnostics.coordination_system_errors,
-        diagnostics.coordination_device_error, stream);
+        diagnostics.coordination_device_error, stream, intermediates.strain_derivatives,
+        workspace.coordination_strain_scratch, intermediates.strain_elements);
     if (status != cudaSuccess) {
       return status;
     }

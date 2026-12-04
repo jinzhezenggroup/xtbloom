@@ -27,8 +27,15 @@ inline bool native_lattice_active(const xtbloom_batch_t& batch) noexcept {
 
 inline xtbloom_status_t validate_host_native_lattice_request(const xtbloom_batch_t& batch,
                                                              std::string& error,
-                                                             bool allow_native_periodic = false) {
-  if (!native_lattice_active(batch)) return XTBLOOM_STATUS_SUCCESS;
+                                                             bool allow_native_periodic = false,
+                                                             bool strain_requested = false) {
+  if (!native_lattice_active(batch)) {
+    if (strain_requested) {
+      error = "native-periodic strain derivatives require native XYZ periodic descriptors";
+      return XTBLOOM_STATUS_NOT_IMPLEMENTED;
+    }
+    return XTBLOOM_STATUS_SUCCESS;
+  }
 
   std::int64_t cell_elements = 0;
   std::size_t cell_bytes = 0u;
@@ -48,6 +55,7 @@ inline xtbloom_status_t validate_host_native_lattice_request(const xtbloom_batch
   }
 
   bool periodic = false;
+  bool all_xyz = true;
   const auto* const axes_ptr = static_cast<const std::int32_t*>(batch.periodic_axes.data);
   const auto* const cells_ptr = static_cast<const std::array<double, 9>*>(batch.cell_matrices.data);
   for (std::int64_t system = 0; system < batch.batch_size; ++system) {
@@ -57,6 +65,7 @@ inline xtbloom_status_t validate_host_native_lattice_request(const xtbloom_batch
     std::memcpy(cell.data(), cells_ptr + static_cast<std::size_t>(system), sizeof(cell));
 
     if (mask == XTBLOOM_PERIODIC_AXES_NONE) {
+      all_xyz = false;
       if (!std::all_of(cell.begin(), cell.end(), [](double value) { return value == 0.0; })) {
         error = "a nonperiodic batch item must use an all-zero cell matrix";
         return XTBLOOM_STATUS_INVALID_ARGUMENT;
@@ -105,6 +114,13 @@ inline xtbloom_status_t validate_host_native_lattice_request(const xtbloom_batch
           "implemented yet";
       return XTBLOOM_STATUS_NOT_IMPLEMENTED;
     }
+  }
+  if (strain_requested && !all_xyz) {
+    error = periodic ? "native-periodic strain derivatives require every batch item to use "
+                       "native XYZ periodicity"
+                     : "native-periodic strain derivatives require native XYZ periodic "
+                       "descriptors";
+    return periodic ? XTBLOOM_STATUS_NOT_SUPPORTED : XTBLOOM_STATUS_NOT_IMPLEMENTED;
   }
   error.clear();
   return XTBLOOM_STATUS_SUCCESS;

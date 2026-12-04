@@ -2184,6 +2184,357 @@ int test_native_periodic_cuda_bridge(std::int32_t device, xtbloom_context_t* cpu
   return 0;
 }
 
+/* Comprehensive GPU-native periodic GFN2 parity, finite-difference, peer
+ * failure, and runtime-semantics suite (issue #478). */
+int test_native_periodic_cuda_parity_and_semantics(std::int32_t device,
+                                                   xtbloom_context_t* cpu_context,
+                                                   bool sanitizer_mode = false) {
+  StreamOwner stream;
+  CUDA_CHECK(stream.create());
+  xtbloom_status_t context_status = XTBLOOM_STATUS_INTERNAL_ERROR;
+  ContextHandle context = make_context(XTBLOOM_BACKEND_CUDA, device, stream.get(), context_status);
+  CHECK(context_status == XTBLOOM_STATUS_SUCCESS);
+  CHECK(context != nullptr);
+
+  xtbloom_compute_options_t strain_options = make_compute_options();
+  strain_options.flags |= XTBLOOM_COMPUTE_STRAIN_DERIVATIVES;
+  strain_options.max_scc_iterations = 60;
+
+  const auto make_periodic_water_singleton = [](const std::vector<double>& cell) {
+    PublicBatch b;
+    b.atom_offsets = {0, 3};
+    b.atomic_numbers = {8, 1, 1};
+    b.positions = {2.10, 2.40, 2.70, 3.53233673, 2.45, 3.81003652, 0.66766327, 2.35, 3.81003652};
+    b.molecular_charges = {0.0};
+    b.unpaired_electrons = {0};
+    b.cell_matrices = cell;
+    b.periodic_axes = {XTBLOOM_PERIODIC_AXES_XYZ};
+    b.bind();
+    return b;
+  };
+
+  /* 1. Singleton and 2-system homogeneous periodic batches (host/device/mixed). */
+  const std::vector<double> skew_cell{
+      9.5, 0.25, 0.0, 0.15, 10.0, 0.0, -0.20, 0.30, 10.5,
+  };
+  {
+    PublicBatch singleton = make_periodic_water_singleton(skew_cell);
+    MaterializedResult cpu_ref;
+    g_scenario = "native-periodic-478/singleton-cpu";
+    CHECK(run_cpu_reference(cpu_context, singleton, strain_options, cpu_ref) == 0);
+    DeviceBatchInputs d_in;
+    CUDA_CHECK(d_in.upload_all(singleton));
+    DeviceInputArray<double> d_cell;
+    DeviceInputArray<std::int32_t> d_axes;
+    CUDA_CHECK(d_cell.upload(singleton.cell_matrices));
+    CUDA_CHECK(d_axes.upload(singleton.periodic_axes));
+    const std::array<std::pair<InputLayout, ResultLayout>, 3> layouts{{
+        {InputLayout::kHost, ResultLayout::kHost},
+        {InputLayout::kDevice, ResultLayout::kDevice},
+        {InputLayout::kMixed, ResultLayout::kMixed},
+    }};
+    for (std::size_t idx = sanitizer_mode ? 2u : 0u; idx < layouts.size(); ++idx) {
+      g_scenario = "native-periodic-478/singleton-cuda";
+      bind_inputs(singleton, &d_in, layouts[idx].first);
+      if (layouts[idx].first == InputLayout::kHost) {
+        singleton.descriptor.cell_matrices = host_input(singleton.cell_matrices);
+        singleton.descriptor.periodic_axes = host_input(singleton.periodic_axes);
+      } else if (layouts[idx].first == InputLayout::kDevice) {
+        singleton.descriptor.cell_matrices = d_cell.descriptor();
+        singleton.descriptor.periodic_axes = d_axes.descriptor();
+      } else {
+        singleton.descriptor.cell_matrices = d_cell.descriptor();
+        singleton.descriptor.periodic_axes = host_input(singleton.periodic_axes);
+      }
+      ResultOwner res;
+      CUDA_CHECK(res.bind(singleton, layouts[idx].second, strain_options.flags));
+      CHECK(xtbloom_compute(context.get(), &singleton.descriptor, &strain_options,
+                            &res.descriptor) == XTBLOOM_STATUS_SUCCESS);
+      CHECK((res.descriptor.flags & XTBLOOM_RESULT_STRAIN_DERIVATIVES) != 0u);
+      MaterializedResult actual;
+      CUDA_CHECK(res.materialize(actual));
+      CHECK(compare_result(res, actual, cpu_ref, strain_options) == 0);
+    }
+  }
+  if (!sanitizer_mode) {
+    PublicBatch homogeneous;
+    homogeneous.atom_offsets = {0, 3, 6};
+    homogeneous.atomic_numbers = {8, 1, 1, 8, 1, 1};
+    homogeneous.positions = {
+        2.10, 2.40, 2.70, 3.53, 2.45, 3.81, 0.67, 2.35, 3.81,
+        2.20, 2.50, 2.60, 3.60, 2.52, 3.74, 0.72, 2.41, 3.78,
+    };
+    homogeneous.molecular_charges = {0.0, 0.0};
+    homogeneous.unpaired_electrons = {0, 0};
+    homogeneous.cell_matrices = skew_cell;
+    homogeneous.cell_matrices.insert(homogeneous.cell_matrices.end(), skew_cell.begin(),
+                                     skew_cell.end());
+    homogeneous.periodic_axes = {XTBLOOM_PERIODIC_AXES_XYZ, XTBLOOM_PERIODIC_AXES_XYZ};
+    homogeneous.bind();
+    MaterializedResult cpu_ref;
+    g_scenario = "native-periodic-478/homogeneous-cpu";
+    CHECK(run_cpu_reference(cpu_context, homogeneous, strain_options, cpu_ref) == 0);
+    ResultOwner res;
+    CUDA_CHECK(res.bind(homogeneous, ResultLayout::kMixed, strain_options.flags));
+    g_scenario = "native-periodic-478/homogeneous-cuda";
+    CHECK(xtbloom_compute(context.get(), &homogeneous.descriptor, &strain_options,
+                          &res.descriptor) == XTBLOOM_STATUS_SUCCESS);
+    MaterializedResult actual;
+    CUDA_CHECK(res.materialize(actual));
+    CHECK(compare_result(res, actual, cpu_ref, strain_options) == 0);
+  }
+
+  /* 2. Unrestricted (spin_channels=2) periodic OH radical: sync + async. */
+  {
+    PublicBatch radical;
+    radical.atom_offsets = {0, 2};
+    radical.atomic_numbers = {8, 1};
+    radical.positions = {1.50, 1.80, 2.10, 1.50, 1.80, 3.93};
+    radical.molecular_charges = {0.0};
+    radical.unpaired_electrons = {1};
+    radical.spin_channels = {2};
+    radical.cell_matrices = {10.2, 0.0, 0.0, 0.15, 10.6, 0.0, -0.10, 0.20, 11.1};
+    radical.periodic_axes = {XTBLOOM_PERIODIC_AXES_XYZ};
+    radical.bind();
+    MaterializedResult cpu_ref;
+    g_scenario = "native-periodic-478/unrestricted-oh-cpu";
+    CHECK(run_cpu_reference(cpu_context, radical, strain_options, cpu_ref) == 0);
+
+    DeviceBatchInputs d_in;
+    CUDA_CHECK(d_in.upload_all(radical));
+    DeviceInputArray<double> d_cell;
+    DeviceInputArray<std::int32_t> d_axes;
+    CUDA_CHECK(d_cell.upload(radical.cell_matrices));
+    CUDA_CHECK(d_axes.upload(radical.periodic_axes));
+    const std::array<std::pair<InputLayout, ResultLayout>, 2> modes{{
+        {InputLayout::kHost, ResultLayout::kHost},
+        {InputLayout::kDevice, ResultLayout::kDevice},
+    }};
+    for (std::size_t idx = sanitizer_mode ? 1u : 0u; idx < modes.size(); ++idx) {
+      const InputLayout in_layout = modes[idx].first;
+      const ResultLayout out_layout = modes[idx].second;
+      g_scenario = "native-periodic-478/unrestricted-oh-sync";
+      bind_inputs(radical, &d_in, in_layout);
+      radical.descriptor.cell_matrices =
+          in_layout == InputLayout::kHost ? host_input(radical.cell_matrices) : d_cell.descriptor();
+      radical.descriptor.periodic_axes =
+          in_layout == InputLayout::kHost ? host_input(radical.periodic_axes) : d_axes.descriptor();
+      ResultOwner res;
+      CUDA_CHECK(res.bind(radical, out_layout, strain_options.flags));
+      CHECK(xtbloom_compute(context.get(), &radical.descriptor, &strain_options, &res.descriptor) ==
+            XTBLOOM_STATUS_SUCCESS);
+      CHECK((res.descriptor.flags & XTBLOOM_RESULT_STRAIN_DERIVATIVES) != 0u);
+      MaterializedResult actual;
+      CUDA_CHECK(res.materialize(actual));
+      CHECK(compare_result(res, actual, cpu_ref, strain_options) == 0);
+    }
+
+    g_scenario = "native-periodic-478/unrestricted-oh-async";
+    bind_inputs(radical, &d_in, InputLayout::kMixed);
+    radical.descriptor.cell_matrices = d_cell.descriptor();
+    radical.descriptor.periodic_axes = host_input(radical.periodic_axes);
+    ResultOwner async_res;
+    CUDA_CHECK(async_res.bind(radical, ResultLayout::kMixed, strain_options.flags));
+    xtbloom_request_t* raw_req = nullptr;
+    CHECK(xtbloom_request_create(context.get(), &raw_req) == XTBLOOM_STATUS_SUCCESS);
+    RequestHandle req(raw_req);
+    CHECK(xtbloom_compute_enqueue(context.get(), &radical.descriptor, &strain_options,
+                                  &async_res.descriptor, req.get()) == XTBLOOM_STATUS_SUCCESS);
+    xtbloom_request_info_t info{};
+    CHECK(xtbloom_request_info_init(&info, sizeof(info)) == XTBLOOM_STATUS_SUCCESS);
+    CHECK(xtbloom_request_wait(req.get(), &info) == XTBLOOM_STATUS_SUCCESS);
+    CHECK(info.state == XTBLOOM_REQUEST_COMPLETE);
+    CHECK(info.completion_status == XTBLOOM_STATUS_SUCCESS);
+    CHECK((info.result_flags & XTBLOOM_RESULT_STRAIN_DERIVATIVES) != 0u);
+    MaterializedResult async_actual;
+    CUDA_CHECK(async_res.materialize(async_actual));
+    async_actual.flags = info.result_flags;
+    CHECK(compare_result(async_res, async_actual, cpu_ref, strain_options) == 0);
+  }
+
+  /* 3. Peer-local SCC failure isolation and complete quiet-NaN publication
+   * including all 9 strain_derivatives elements of the failed peer. */
+  {
+    PublicBatch ragged_fail;
+    ragged_fail.atom_offsets = {0, 1, 4};
+    ragged_fail.atomic_numbers = {10, 8, 1, 1};
+    ragged_fail.positions = {
+        1.0, 1.0, 1.0, 2.10, 2.40, 2.70, 3.53233673, 2.45, 3.81003652, 0.66766327, 2.35, 3.81003652,
+    };
+    ragged_fail.molecular_charges = {0.0, 0.0};
+    ragged_fail.unpaired_electrons = {0, 0};
+    ragged_fail.cell_matrices = {
+        12.0, 0.0, 0.0, 0.0, 12.0, 0.0, 0.0, 0.0, 12.0,
+        10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0,
+    };
+    ragged_fail.periodic_axes = {XTBLOOM_PERIODIC_AXES_XYZ, XTBLOOM_PERIODIC_AXES_XYZ};
+    ragged_fail.bind();
+
+    xtbloom_compute_options_t fail_opts = strain_options;
+    fail_opts.max_scc_iterations = 2;
+    ResultOwner cpu_fail_owner;
+    CUDA_CHECK(cpu_fail_owner.bind(ragged_fail, ResultLayout::kHost, fail_opts.flags));
+    g_scenario = "native-periodic-478/peer-failure-cpu";
+    CHECK(xtbloom_compute(cpu_context, &ragged_fail.descriptor, &fail_opts,
+                          &cpu_fail_owner.descriptor) == XTBLOOM_STATUS_SUCCESS);
+    MaterializedResult cpu_fail_ref;
+    CUDA_CHECK(cpu_fail_owner.materialize(cpu_fail_ref));
+    CHECK(cpu_fail_ref.statuses[0] == XTBLOOM_STATUS_SUCCESS);
+    CHECK(cpu_fail_ref.statuses[1] == XTBLOOM_STATUS_SCC_NOT_CONVERGED);
+
+    const std::vector<ResultLayout> fail_layouts =
+        sanitizer_mode ? std::vector<ResultLayout>{ResultLayout::kDevice}
+                       : std::vector<ResultLayout>{ResultLayout::kHost, ResultLayout::kDevice};
+    for (const ResultLayout out_layout : fail_layouts) {
+      g_scenario = "native-periodic-478/peer-failure-nan-strain";
+      ResultOwner fail_res;
+      CUDA_CHECK(fail_res.bind(ragged_fail, out_layout, fail_opts.flags));
+      CHECK(xtbloom_compute(context.get(), &ragged_fail.descriptor, &fail_opts,
+                            &fail_res.descriptor) == XTBLOOM_STATUS_SUCCESS);
+      CHECK((fail_res.descriptor.flags & XTBLOOM_RESULT_STRAIN_DERIVATIVES) != 0u);
+      MaterializedResult actual;
+      CUDA_CHECK(fail_res.materialize(actual));
+      CHECK(actual.statuses[0] == XTBLOOM_STATUS_SUCCESS);
+      CHECK(actual.converged[0] == 1u);
+      CHECK(actual.statuses[1] == XTBLOOM_STATUS_SCC_NOT_CONVERGED);
+      CHECK(actual.converged[1] == 0u);
+      CHECK(std::fabs(actual.energies[0] - cpu_fail_ref.energies[0]) <= 1.0e-10);
+      for (std::size_t k = 0u; k < 3u; ++k) {
+        CHECK(std::fabs(actual.forces[k] - cpu_fail_ref.forces[k]) <= 1.0e-8);
+      }
+      for (std::size_t k = 0u; k < 9u; ++k) {
+        CHECK(std::fabs(actual.strain_derivatives[k] - cpu_fail_ref.strain_derivatives[k]) <=
+              1.0e-8);
+      }
+      /* Failed peer slices must be completely filled with quiet NaNs. */
+      CHECK(std::isnan(actual.energies[1]));
+      for (std::size_t k = 3u; k < 12u; ++k) CHECK(std::isnan(actual.forces[k]));
+      for (std::size_t k = 1u; k < 4u; ++k) CHECK(std::isnan(actual.atomic_charges[k]));
+      for (std::size_t k = 9u; k < 18u; ++k) CHECK(std::isnan(actual.strain_derivatives[k]));
+    }
+  }
+
+  /* 4. Stream-capture rejection and caller CUDA device restoration. */
+  {
+    PublicBatch cap_batch = make_periodic_water_singleton(skew_cell);
+    ResultOwner cap_res;
+    CUDA_CHECK(cap_res.bind(cap_batch, ResultLayout::kHost, strain_options.flags));
+    g_scenario = "native-periodic-478/stream-capture-rejection";
+    CUDA_CHECK(cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal));
+    const xtbloom_status_t cap_status =
+        xtbloom_compute(context.get(), &cap_batch.descriptor, &strain_options, &cap_res.descriptor);
+    cudaGraph_t captured = nullptr;
+    (void)cudaStreamEndCapture(stream.get(), &captured);
+    if (captured != nullptr) (void)cudaGraphDestroy(captured);
+    CHECK(cap_status == XTBLOOM_STATUS_NOT_SUPPORTED);
+    bool unchanged = false;
+    CUDA_CHECK(cap_res.unchanged(unchanged));
+    CHECK(unchanged);
+    CHECK(cap_res.descriptor.flags == kResultFlagsCanary);
+
+    int after_device = -1;
+    CUDA_CHECK(cudaGetDevice(&after_device));
+    CHECK(after_device == device);
+  }
+
+  /* 5. Direct GPU Cartesian and all-6 symmetric strain finite differences
+   * (independent of the CPU backend). */
+  if (!sanitizer_mode) {
+    PublicBatch fd_base = make_periodic_water_singleton(skew_cell);
+    ResultOwner analytic_res;
+    CUDA_CHECK(analytic_res.bind(fd_base, ResultLayout::kHost, strain_options.flags));
+    g_scenario = "native-periodic-478/fd-analytic";
+    CHECK(xtbloom_compute(context.get(), &fd_base.descriptor, &strain_options,
+                          &analytic_res.descriptor) == XTBLOOM_STATUS_SUCCESS);
+    MaterializedResult analytic;
+    CUDA_CHECK(analytic_res.materialize(analytic));
+    CHECK(std::fabs(analytic.strain_derivatives[1] - analytic.strain_derivatives[3]) <= 1.0e-12);
+    CHECK(std::fabs(analytic.strain_derivatives[2] - analytic.strain_derivatives[6]) <= 1.0e-12);
+    CHECK(std::fabs(analytic.strain_derivatives[5] - analytic.strain_derivatives[7]) <= 1.0e-12);
+
+    xtbloom_compute_options_t energy_opts = strain_options;
+    energy_opts.flags = XTBLOOM_COMPUTE_ENERGY;
+    energy_opts.charge_tolerance = 1.0e-11;
+    energy_opts.energy_tolerance = 1.0e-12;
+    auto eval_gpu_energy = [&](const PublicBatch& b, double& energy_out) -> int {
+      ResultOwner r;
+      CUDA_CHECK(r.bind(b, ResultLayout::kHost, energy_opts.flags));
+      CHECK(xtbloom_compute(context.get(), &b.descriptor, &energy_opts, &r.descriptor) ==
+            XTBLOOM_STATUS_SUCCESS);
+      MaterializedResult m;
+      CUDA_CHECK(r.materialize(m));
+      CHECK(m.statuses[0] == XTBLOOM_STATUS_SUCCESS && m.converged[0] == 1u);
+      energy_out = m.energies[0];
+      return 0;
+    };
+
+    const double h_pos = 1.0e-4;
+    for (std::size_t axis = 0u; axis < 3u; ++axis) {
+      g_scenario = "native-periodic-478/fd-cartesian";
+      PublicBatch plus = fd_base;
+      PublicBatch minus = fd_base;
+      plus.positions[axis] += h_pos;
+      minus.positions[axis] -= h_pos;
+      plus.bind();
+      minus.bind();
+      double e_plus = 0.0, e_minus = 0.0;
+      if (const int line = eval_gpu_energy(plus, e_plus); line != 0) return line;
+      if (const int line = eval_gpu_energy(minus, e_minus); line != 0) return line;
+      const double fd_force = -(e_plus - e_minus) / (2.0 * h_pos);
+      CHECK(std::fabs(fd_force - analytic.forces[axis]) <= 2.0e-6);
+    }
+
+    const double h_strain = 1.0e-4;
+    const std::array<std::pair<int, int>, 6> modes{{
+        {0, 0},
+        {1, 1},
+        {2, 2},
+        {0, 1},
+        {0, 2},
+        {1, 2},
+    }};
+    for (const auto& mode : modes) {
+      const int row = mode.first;
+      const int col = mode.second;
+      g_scenario = "native-periodic-478/fd-strain";
+      auto deform = [&](double eps) {
+        double m[3][3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
+        if (row == col) {
+          m[row][col] += eps;
+        } else {
+          m[row][col] += 0.5 * eps;
+          m[col][row] += 0.5 * eps;
+        }
+        PublicBatch out = fd_base;
+        for (std::size_t atom = 0u; atom < 3u; ++atom) {
+          const double x = fd_base.positions[atom * 3u];
+          const double y = fd_base.positions[atom * 3u + 1u];
+          const double z = fd_base.positions[atom * 3u + 2u];
+          out.positions[atom * 3u] = m[0][0] * x + m[0][1] * y + m[0][2] * z;
+          out.positions[atom * 3u + 1u] = m[1][0] * x + m[1][1] * y + m[1][2] * z;
+          out.positions[atom * 3u + 2u] = m[2][0] * x + m[2][1] * y + m[2][2] * z;
+        }
+        for (std::size_t vec = 0u; vec < 3u; ++vec) {
+          const double x = fd_base.cell_matrices[vec * 3u];
+          const double y = fd_base.cell_matrices[vec * 3u + 1u];
+          const double z = fd_base.cell_matrices[vec * 3u + 2u];
+          out.cell_matrices[vec * 3u] = m[0][0] * x + m[0][1] * y + m[0][2] * z;
+          out.cell_matrices[vec * 3u + 1u] = m[1][0] * x + m[1][1] * y + m[1][2] * z;
+          out.cell_matrices[vec * 3u + 2u] = m[2][0] * x + m[2][1] * y + m[2][2] * z;
+        }
+        out.bind();
+        return out;
+      };
+      double e_plus = 0.0, e_minus = 0.0;
+      if (const int line = eval_gpu_energy(deform(h_strain), e_plus); line != 0) return line;
+      if (const int line = eval_gpu_energy(deform(-h_strain), e_minus); line != 0) return line;
+      const double fd_strain = (e_plus - e_minus) / (2.0 * h_strain);
+      CHECK(std::fabs(fd_strain - analytic.strain_derivatives[row * 3 + col]) <= 2.0e-6);
+    }
+  }
+  return 0;
+}
+
 int test_native_lattice_refusal_matrix(std::int32_t device) {
   StreamOwner stream;
   CUDA_CHECK(stream.create());
@@ -5405,19 +5756,21 @@ int main(int argc, char** argv) {
   const bool lattice_only = argc == 2 && std::strcmp(argv[1], "--lattice-only") == 0;
   const bool lattice_sanitizer = argc == 2 && std::strcmp(argv[1], "--lattice-sanitizer") == 0;
   const bool periodic_only = argc == 2 && std::strcmp(argv[1], "--periodic-only") == 0;
+  const bool periodic_sanitizer = argc == 2 && std::strcmp(argv[1], "--periodic-sanitizer") == 0;
   const bool electric_field_only = argc == 2 && std::strcmp(argv[1], "--electric-field-only") == 0;
   const bool gfn1_only = argc == 2 && std::strcmp(argv[1], "--gfn1-only") == 0;
   const bool gfn1_sanitizer = argc == 2 && std::strcmp(argv[1], "--gfn1-sanitizer") == 0;
   const bool gfn1_profile = argc == 2 && std::strcmp(argv[1], "--gfn1-profile") == 0;
   if (argc != 1 && !request_only && !request_sanitizer && !request_profile &&
       !context_request_sanitizer && !context_request_profile && !mixer_sanitizer && !lattice_only &&
-      !lattice_sanitizer && !periodic_only && !electric_field_only && !gfn1_only &&
-      !gfn1_sanitizer && !gfn1_profile) {
+      !lattice_sanitizer && !periodic_only && !periodic_sanitizer && !electric_field_only &&
+      !gfn1_only && !gfn1_sanitizer && !gfn1_profile) {
     std::fprintf(stderr,
                  "usage: %s [--request-only|--request-sanitizer|--request-profile|"
                  "--context-request-sanitizer|--context-request-profile|"
                  "--mixer-sanitizer|--lattice-only|--lattice-sanitizer|--periodic-only|"
-                 "--electric-field-only|--gfn1-only|--gfn1-sanitizer|--gfn1-profile]\n",
+                 "--periodic-sanitizer|--electric-field-only|--gfn1-only|--gfn1-sanitizer|"
+                 "--gfn1-profile]\n",
                  argv[0]);
     return 2;
   }
@@ -5458,7 +5811,15 @@ int main(int argc, char** argv) {
   if (gfn1_only) return test_gfn1_public_execution(device, cpu_context.get());
   if (gfn1_sanitizer) return test_gfn1_public_execution(device, cpu_context.get(), true);
   if (gfn1_profile) return test_gfn1_profile(device, cpu_context.get());
-  if (periodic_only) return test_native_periodic_cuda_bridge(device, cpu_context.get());
+  if (periodic_only) {
+    if (const int line = test_native_periodic_cuda_bridge(device, cpu_context.get()); line != 0) {
+      return line;
+    }
+    return test_native_periodic_cuda_parity_and_semantics(device, cpu_context.get(), false);
+  }
+  if (periodic_sanitizer) {
+    return test_native_periodic_cuda_parity_and_semantics(device, cpu_context.get(), true);
+  }
   MaterializedResult reference;
   g_scenario = "CPU-reference";
   if (const int line = run_cpu_reference(cpu_context.get(), batch, options, reference); line != 0) {
@@ -5523,6 +5884,11 @@ int main(int argc, char** argv) {
     return line;
   }
   if (const int line = test_native_periodic_cuda_bridge(device, cpu_context.get()); line != 0) {
+    return line;
+  }
+  if (const int line =
+          test_native_periodic_cuda_parity_and_semantics(device, cpu_context.get(), false);
+      line != 0) {
     return line;
   }
   if (const int line = test_native_lattice_refusal_matrix(device); line != 0) return line;

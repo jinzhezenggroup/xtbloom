@@ -1079,6 +1079,8 @@ struct FixedTopologyComparisonDeviceBinding {
   std::int64_t periodic_axis_elements = 0;
   std::int64_t lattice_systems = 0;
   std::uint8_t reject_native_external_combinations = 0u;
+  std::uint8_t allow_native_periodic = 0u;
+  std::uint8_t require_all_periodic_for_strain = 0u;
   std::uint32_t* request_error = nullptr;
 };
 
@@ -1150,6 +1152,11 @@ __global__ void validate_lattice_request_kernel(FixedTopologyComparisonDeviceBin
         return;
       }
     }
+    if (binding.require_all_periodic_for_strain != 0u) {
+      atomicMax(binding.request_error, binding.allow_native_periodic != 0u
+                                           ? kGfn2RequestErrorNotSupported
+                                           : kGfn2RequestErrorNotImplemented);
+    }
     return;
   }
   if ((mask & ~XTBLOOM_PERIODIC_AXES_XYZ) != 0) {
@@ -1168,7 +1175,9 @@ __global__ void validate_lattice_request_kernel(FixedTopologyComparisonDeviceBin
     atomicMax(binding.request_error, kGfn2RequestErrorNotSupported);
     return;
   }
-  atomicMax(binding.request_error, kGfn2RequestErrorNotImplemented);
+  if (binding.allow_native_periodic == 0u) {
+    atomicMax(binding.request_error, kGfn2RequestErrorNotImplemented);
+  }
 }
 
 cudaError_t compare_fixed_topology_async(const FixedTopologyComparisonDeviceBinding& binding,
@@ -1182,10 +1191,8 @@ cudaError_t compare_fixed_topology_async(const FixedTopologyComparisonDeviceBind
       binding.expected_unpaired_electrons == nullptr || binding.expected_spin_channels == nullptr ||
       (binding.point_offset_elements != 0 && binding.expected_point_offsets == nullptr) ||
       (binding.response_offset_elements != 0 && binding.expected_response_offsets == nullptr) ||
-      (binding.cell_elements != 0 &&
-       (binding.cell_matrices == nullptr || binding.expected_cell_matrices == nullptr)) ||
-      (binding.periodic_axis_elements != 0 &&
-       (binding.periodic_axes == nullptr || binding.expected_periodic_axes == nullptr))) {
+      (binding.cell_elements != 0 && binding.expected_cell_matrices == nullptr) ||
+      (binding.periodic_axis_elements != 0 && binding.expected_periodic_axes == nullptr)) {
     return cudaErrorInvalidValue;
   }
   std::int64_t maximum = binding.atom_offset_elements;
@@ -1648,6 +1655,7 @@ struct PublicResultState {
   double* atomic_charges = nullptr;
   double* point_forces = nullptr;
   double* dipole_moments = nullptr;
+  double* strain_derivatives = nullptr;
   std::int32_t* iterations = nullptr;
   std::uint8_t* converged = nullptr;
   xtbloom_status_t* system_statuses = nullptr;
@@ -2156,6 +2164,9 @@ struct Gfn2CudaExecutionCache::Impl {
                          inference.publication_results.batch_elements, xtbloom_status_t);
     XTBLOOM_REJECT_WRITE("inference dipole results", inference.publication_results.dipole_moments,
                          inference.publication_results.dipole_moment_elements, double);
+    XTBLOOM_REJECT_WRITE("inference strain results",
+                         inference.publication_results.strain_derivatives,
+                         inference.publication_results.strain_elements, double);
     XTBLOOM_REJECT_WRITE("inference epoch snapshot", inference.publication_workspace.epoch_snapshot,
                          inference.publication_workspace.epoch_snapshot_elements, std::uint64_t);
     XTBLOOM_REJECT_WRITE("inference system diagnostics",
@@ -2186,6 +2197,9 @@ struct Gfn2CudaExecutionCache::Impl {
     XTBLOOM_REJECT_WRITE("public-result dipole staging",
                          public_result.device_staging.dipole_moments,
                          public_result.device_staging.dipole_moment_elements, double);
+    XTBLOOM_REJECT_WRITE("public-result strain staging",
+                         public_result.device_staging.strain_derivatives,
+                         public_result.device_staging.strain_elements, double);
     XTBLOOM_REJECT_WRITE("public-result diagnostics", public_result.diagnostics.control,
                          public_result.diagnostics.control_elements, Gfn2PublicResultBridgeControl);
 #ifdef XTBLOOM_CUDA_SCC_DIAGNOSTICS
@@ -4110,10 +4124,20 @@ struct Gfn2CudaExecutionCache::Impl {
       error = "force descriptor element count overflows int64_t";
       return XTBLOOM_STATUS_ALLOCATION_FAILED;
     }
-    const bool force_mode = (candidate.host.key.flags &
-                             (static_cast<std::uint32_t>(XTBLOOM_COMPUTE_FORCES) |
-                              static_cast<std::uint32_t>(XTBLOOM_COMPUTE_POINT_CHARGE_FORCES) |
-                              static_cast<std::uint32_t>(XTBLOOM_COMPUTE_DIPOLE_MOMENTS))) != 0u;
+    const bool strain_mode = candidate.host.key.native_lattice_enabled &&
+                             (candidate.host.key.flags &
+                              static_cast<std::uint32_t>(XTBLOOM_COMPUTE_STRAIN_DERIVATIVES)) != 0u;
+    const bool force_mode =
+        (candidate.host.key.flags &
+         (static_cast<std::uint32_t>(XTBLOOM_COMPUTE_FORCES) |
+          static_cast<std::uint32_t>(XTBLOOM_COMPUTE_POINT_CHARGE_FORCES) |
+          static_cast<std::uint32_t>(XTBLOOM_COMPUTE_DIPOLE_MOMENTS) |
+          static_cast<std::uint32_t>(XTBLOOM_COMPUTE_STRAIN_DERIVATIVES))) != 0u;
+    std::int64_t strain_elements = 0;
+    if (strain_mode && !checked_elements(batch, 9, strain_elements)) {
+      error = "strain derivative element count overflows int64_t";
+      return XTBLOOM_STATUS_ALLOCATION_FAILED;
+    }
     const bool explicit_points = points != 0;
     const bool d4_enabled = candidate.host.d4_enabled;
     const bool gfn1_enabled = candidate.host.gfn1_enabled;
@@ -4405,6 +4429,12 @@ struct Gfn2CudaExecutionCache::Impl {
       std::size_t external_point_scratch = 0u;
       std::size_t composition_qm_scratch = 0u;
       std::size_t composition_point_scratch = 0u;
+      std::size_t public_strain = 0u;
+      std::size_t staged_strain = 0u;
+      std::size_t h0_strain_scratch = 0u;
+      std::size_t integral_strain_scratch = 0u;
+      std::size_t coordination_strain_scratch = 0u;
+      std::size_t classical_strain_scratch = 0u;
     } execution;
 
     ArenaLayout execution_layout;
@@ -4537,6 +4567,14 @@ struct Gfn2CudaExecutionCache::Impl {
           execution_layout.append<double>(explicit_points ? point_coordinates : 0);
       execution.composition_qm_scratch = execution_layout.append<double>(coordinates);
       execution.composition_point_scratch = execution_layout.append<double>(point_coordinates);
+      if (strain_mode) {
+        execution.public_strain = execution_layout.append<double>(strain_elements);
+        execution.staged_strain = execution_layout.append<double>(strain_elements);
+        execution.h0_strain_scratch = execution_layout.append<double>(strain_elements);
+        execution.integral_strain_scratch = execution_layout.append<double>(strain_elements);
+        execution.coordination_strain_scratch = execution_layout.append<double>(strain_elements);
+        execution.classical_strain_scratch = execution_layout.append<double>(strain_elements);
+      }
     }
     if (!execution_layout.valid()) {
       error = "force execution arena layout overflows size_t";
@@ -5061,6 +5099,9 @@ struct Gfn2CudaExecutionCache::Impl {
           execution_arena, execution.staged_point_force, point_coordinates);
       binding.results.forces = {public_qm_force, coordinates, public_point_force, point_coordinates,
                                 token};
+      binding.results.strain_derivatives =
+          strain_mode ? arena_pointer<double>(execution_arena, execution.public_strain) : nullptr;
+      binding.results.strain_elements = strain_mode ? strain_elements : 0;
 
       binding.intermediates.post_scc_potential = {
           {post_complete_shell, shells, post_complete_atom, atoms, post_complete_dipole,
@@ -5111,6 +5152,10 @@ struct Gfn2CudaExecutionCache::Impl {
           arena_pointer<double>(execution_arena, execution.overlap_adjoint);
       auto* const electronic_gradient =
           arena_pointer<double>(execution_arena, execution.electronic_gradient);
+      auto* const staged_strain =
+          strain_mode ? arena_pointer<double>(execution_arena, execution.staged_strain) : nullptr;
+      binding.intermediates.strain_derivatives = staged_strain;
+      binding.intermediates.strain_elements = strain_mode ? strain_elements : 0;
       binding.intermediates.h0 = {
           overlap_adjoint,
           matrices,
@@ -5118,7 +5163,9 @@ struct Gfn2CudaExecutionCache::Impl {
           atoms,
           electronic_gradient,
           coordinates,
-          token};
+          token,
+          staged_strain,
+          strain_mode ? strain_elements : 0};
       binding.intermediates.hamiltonian = {
           overlap_adjoint,
           matrices,
@@ -5130,7 +5177,8 @@ struct Gfn2CudaExecutionCache::Impl {
           force_quadrupole_matrix_elements,
           token};
       binding.intermediates.classical = {
-          arena_pointer<double>(execution_arena, execution.classical_force), coordinates, token};
+          arena_pointer<double>(execution_arena, execution.classical_force), coordinates, token,
+          staged_strain, strain_mode ? strain_elements : 0};
       binding.intermediates.explicit_qm_forces = arena_pointer_if<double>(
           execution_arena, execution.explicit_qm_force, explicit_points ? coordinates : 0);
       binding.intermediates.explicit_qm_force_elements = explicit_points ? coordinates : 0;
@@ -5230,7 +5278,10 @@ struct Gfn2CudaExecutionCache::Impl {
           coordinates,
           sequence_pool + kH0Sequence,
           1,
-          token};
+          token,
+          strain_mode ? arena_pointer<double>(execution_arena, execution.h0_strain_scratch)
+                      : nullptr,
+          strain_mode ? strain_elements : 0};
       binding.workspace.hamiltonian = {
           arena_pointer<double>(execution_arena, execution.hamiltonian_overlap_scratch),
           matrices,
@@ -5244,8 +5295,14 @@ struct Gfn2CudaExecutionCache::Impl {
           1,
           token};
       binding.workspace.integral = {
-          arena_pointer<double>(execution_arena, execution.integral_gradient_scratch), coordinates,
-          sequence_pool + kIntegralSequence, 1, token};
+          arena_pointer<double>(execution_arena, execution.integral_gradient_scratch),
+          coordinates,
+          sequence_pool + kIntegralSequence,
+          1,
+          token,
+          strain_mode ? arena_pointer<double>(execution_arena, execution.integral_strain_scratch)
+                      : nullptr,
+          strain_mode ? strain_elements : 0};
       binding.workspace.electronic = {mask(kH0SuccessMask), mask(kHamiltonianSuccessMask), batch,
                                       token};
       binding.workspace.coordination = {
@@ -5365,6 +5422,14 @@ struct Gfn2CudaExecutionCache::Impl {
         binding.plan.classical_plan.native_ewald_batch = native_ewald;
         binding.plan.classical_plan.native_multipole_batch = native_multipole;
         binding.plan.classical_plan.native_d4_batch = native_d4;
+        if (strain_mode) {
+          binding.workspace.classical.strain_scratch =
+              arena_pointer<double>(execution_arena, execution.classical_strain_scratch);
+          binding.workspace.classical.strain_elements = strain_elements;
+          binding.workspace.coordination_strain_scratch =
+              arena_pointer<double>(execution_arena, execution.coordination_strain_scratch);
+          binding.workspace.coordination_strain_elements = strain_elements;
+        }
       }
       if (gfn1_enabled) {
         binding.workspace.classical.gfn1_correction = {
@@ -5523,6 +5588,14 @@ struct Gfn2CudaExecutionCache::Impl {
         cuda_status =
             cudaMemsetAsync(binding.results.forces.point_forces, 0xff, output_bytes, stream);
       }
+      if (cuda_status == cudaSuccess && binding.results.strain_elements != 0) {
+        if (!checked_bytes(binding.results.strain_elements, sizeof(double), output_bytes)) {
+          error = "strain smoke output extent overflows size_t";
+          return XTBLOOM_STATUS_ALLOCATION_FAILED;
+        }
+        cuda_status =
+            cudaMemsetAsync(binding.results.strain_derivatives, 0xff, output_bytes, stream);
+      }
     }
     if (cuda_status == cudaSuccess) {
       cuda_status = cudaMemsetAsync(candidate.state_seed.scc.free_energies, 0,
@@ -5605,16 +5678,13 @@ struct Gfn2CudaExecutionCache::Impl {
     const std::int64_t points = candidate.host.external.total_point_charges;
     const std::uint64_t token = candidate.host.plan_token;
     const std::uint32_t requested = candidate.host.key.flags;
-    /* The internal inference publication ABI predates the v3 strain suffix.
-     * Strain is published by the energy/force bridge, so keep it in the
-     * complete request identity above but omit it from this fixed-property
-     * publication mask. */
     const std::uint32_t publication_requested =
         requested & (static_cast<std::uint32_t>(XTBLOOM_COMPUTE_ENERGY) |
                      static_cast<std::uint32_t>(XTBLOOM_COMPUTE_FORCES) |
                      static_cast<std::uint32_t>(XTBLOOM_COMPUTE_ATOMIC_CHARGES) |
                      static_cast<std::uint32_t>(XTBLOOM_COMPUTE_POINT_CHARGE_FORCES) |
-                     static_cast<std::uint32_t>(XTBLOOM_COMPUTE_DIPOLE_MOMENTS));
+                     static_cast<std::uint32_t>(XTBLOOM_COMPUTE_DIPOLE_MOMENTS) |
+                     static_cast<std::uint32_t>(XTBLOOM_COMPUTE_STRAIN_DERIVATIVES));
     const bool d4_enabled = candidate.host.d4_enabled;
     const bool gfn1_enabled = candidate.host.gfn1_enabled;
     const bool energy_requested =
@@ -5627,12 +5697,16 @@ struct Gfn2CudaExecutionCache::Impl {
         (requested & static_cast<std::uint32_t>(XTBLOOM_COMPUTE_POINT_CHARGE_FORCES)) != 0u;
     const bool dipoles_requested =
         (requested & static_cast<std::uint32_t>(XTBLOOM_COMPUTE_DIPOLE_MOMENTS)) != 0u;
+    const bool strain_requested =
+        (requested & static_cast<std::uint32_t>(XTBLOOM_COMPUTE_STRAIN_DERIVATIVES)) != 0u;
     std::int64_t coordinates = 0;
     std::int64_t point_coordinates = 0;
+    std::int64_t strain_components = 0;
     std::int64_t d4_weight_elements = 0;
     std::int64_t gfn1_weight_elements = 0;
     if (requested == 0u || !checked_elements(atoms, 3, coordinates) ||
         !checked_elements(points, 3, point_coordinates) ||
+        !checked_elements(batch, 9, strain_components) ||
         !checked_elements(atoms, kGfn2D4MaximumReferences, d4_weight_elements) ||
         !checked_elements(atoms, kGfn1D3MaximumReferences, gfn1_weight_elements)) {
       error = "inference result extent or requested-property mask is invalid";
@@ -5668,6 +5742,7 @@ struct Gfn2CudaExecutionCache::Impl {
       std::size_t result_atomic_charges = 0u;
       std::size_t result_point_forces = 0u;
       std::size_t result_dipole_moments = 0u;
+      std::size_t result_strain_derivatives = 0u;
       std::size_t result_iterations = 0u;
       std::size_t result_converged = 0u;
       std::size_t result_system_statuses = 0u;
@@ -5715,6 +5790,8 @@ struct Gfn2CudaExecutionCache::Impl {
     offset.result_point_forces =
         layout.append<double>(point_forces_requested ? point_coordinates : 0);
     offset.result_dipole_moments = layout.append<double>(dipoles_requested ? 3 * batch : 0);
+    offset.result_strain_derivatives =
+        layout.append<double>(strain_requested ? strain_components : 0);
     offset.result_iterations = layout.append<std::int32_t>(batch);
     offset.result_converged = layout.append<std::uint8_t>(batch);
     offset.result_system_statuses = layout.append<xtbloom_status_t>(batch);
@@ -5942,6 +6019,8 @@ struct Gfn2CudaExecutionCache::Impl {
         input_if_requested(candidate.energy_force.stationary_projection.atomic_dipoles,
                            dipoles_requested),
         dipoles_requested ? coordinates : 0,
+        input_if_requested(candidate.energy_force.results.strain_derivatives, strain_requested),
+        strain_requested ? strain_components : 0,
     };
     inference.publication_results = {
         arena_pointer_if<double>(arena, offset.result_energies, energy_requested ? batch : 0),
@@ -5962,6 +6041,9 @@ struct Gfn2CudaExecutionCache::Impl {
         arena_pointer_if<double>(arena, offset.result_dipole_moments,
                                  dipoles_requested ? 3 * batch : 0),
         dipoles_requested ? 3 * batch : 0,
+        arena_pointer_if<double>(arena, offset.result_strain_derivatives,
+                                 strain_requested ? strain_components : 0),
+        strain_requested ? strain_components : 0,
     };
     inference.publication_workspace = {
         arena_pointer<std::uint64_t>(arena, offset.publication_epoch_snapshot), 1, token};
@@ -6011,6 +6093,8 @@ struct Gfn2CudaExecutionCache::Impl {
         (requested & static_cast<std::uint32_t>(XTBLOOM_COMPUTE_POINT_CHARGE_FORCES)) != 0u;
     const bool dipoles_requested =
         (requested & static_cast<std::uint32_t>(XTBLOOM_COMPUTE_DIPOLE_MOMENTS)) != 0u;
+    const bool strain_requested =
+        (requested & static_cast<std::uint32_t>(XTBLOOM_COMPUTE_STRAIN_DERIVATIVES)) != 0u;
 
     struct HostOffsets {
       std::size_t energies = 0u;
@@ -6018,6 +6102,7 @@ struct Gfn2CudaExecutionCache::Impl {
       std::size_t atomic_charges = 0u;
       std::size_t point_forces = 0u;
       std::size_t dipole_moments = 0u;
+      std::size_t strain_derivatives = 0u;
       std::size_t iterations = 0u;
       std::size_t converged = 0u;
       std::size_t system_statuses = 0u;
@@ -6032,6 +6117,7 @@ struct Gfn2CudaExecutionCache::Impl {
       std::size_t atomic_charges = 0u;
       std::size_t point_forces = 0u;
       std::size_t dipole_moments = 0u;
+      std::size_t strain_derivatives = 0u;
       std::size_t iterations = 0u;
       std::size_t converged = 0u;
       std::size_t system_statuses = 0u;
@@ -6056,6 +6142,8 @@ struct Gfn2CudaExecutionCache::Impl {
     host_offset.point_forces =
         host_layout.append<double>(point_forces_requested ? point_coordinates : 0);
     host_offset.dipole_moments = host_layout.append<double>(dipoles_requested ? 3 * batch : 0);
+    host_offset.strain_derivatives =
+        host_layout.append<double>(strain_requested ? lattice_elements : 0);
     host_offset.iterations = host_layout.append<std::int32_t>(batch);
     host_offset.converged = host_layout.append<std::uint8_t>(batch);
     host_offset.system_statuses = host_layout.append<xtbloom_status_t>(batch);
@@ -6071,6 +6159,8 @@ struct Gfn2CudaExecutionCache::Impl {
     device_offset.point_forces =
         device_layout.append<double>(point_forces_requested ? point_coordinates : 0);
     device_offset.dipole_moments = device_layout.append<double>(dipoles_requested ? 3 * batch : 0);
+    device_offset.strain_derivatives =
+        device_layout.append<double>(strain_requested ? lattice_elements : 0);
     device_offset.iterations = device_layout.append<std::int32_t>(batch);
     device_offset.converged = device_layout.append<std::uint8_t>(batch);
     device_offset.system_statuses = device_layout.append<xtbloom_status_t>(batch);
@@ -6124,6 +6214,8 @@ struct Gfn2CudaExecutionCache::Impl {
                                                   point_forces_requested ? point_coordinates : 0);
     state.dipole_moments = arena_pointer_if<double>(host_arena, host_offset.dipole_moments,
                                                     dipoles_requested ? 3 * batch : 0);
+    state.strain_derivatives = arena_pointer_if<double>(host_arena, host_offset.strain_derivatives,
+                                                        strain_requested ? lattice_elements : 0);
     state.iterations = arena_pointer<std::int32_t>(host_arena, host_offset.iterations);
     state.converged = arena_pointer<std::uint8_t>(host_arena, host_offset.converged);
     state.system_statuses =
@@ -6179,6 +6271,9 @@ struct Gfn2CudaExecutionCache::Impl {
         arena_pointer_if<double>(device_arena, device_offset.dipole_moments,
                                  dipoles_requested ? 3 * batch : 0),
         dipoles_requested ? 3 * batch : 0,
+        arena_pointer_if<double>(device_arena, device_offset.strain_derivatives,
+                                 strain_requested ? lattice_elements : 0),
+        strain_requested ? lattice_elements : 0,
     };
     state.diagnostics = {
         arena_pointer<Gfn2PublicResultBridgeControl>(device_arena, device_offset.control),
@@ -7066,12 +7161,17 @@ struct Gfn2CudaExecutionCache::Impl {
 
   xtbloom_status_t validate_native_lattice_request_sync(const xtbloom_batch_t& batch,
                                                         std::string& error,
-                                                        bool allow_native_periodic = false) {
+                                                        bool allow_native_periodic = false,
+                                                        bool strain_requested = false) {
     if (native_lattice_staging_poisoned) {
       error = "CUDA native-cell staging is poisoned by an earlier stream-settlement failure";
       return XTBLOOM_STATUS_INTERNAL_ERROR;
     }
     if (!native_lattice_active(batch)) {
+      if (strain_requested) {
+        error = "native-periodic strain derivatives require native XYZ periodic descriptors";
+        return XTBLOOM_STATUS_NOT_IMPLEMENTED;
+      }
       return XTBLOOM_STATUS_SUCCESS;
     }
     if (native_lattice_staging_pending) {
@@ -7100,7 +7200,8 @@ struct Gfn2CudaExecutionCache::Impl {
     const bool cells_host = batch.cell_matrices.memory_space == XTBLOOM_MEMORY_HOST;
     const bool axes_host = batch.periodic_axes.memory_space == XTBLOOM_MEMORY_HOST;
     if (cells_host && axes_host) {
-      return validate_host_native_lattice_request(batch, error, allow_native_periodic);
+      return validate_host_native_lattice_request(batch, error, allow_native_periodic,
+                                                  strain_requested);
     }
 
     if (native_lattice_event.get() == nullptr) {
@@ -7207,7 +7308,8 @@ struct Gfn2CudaExecutionCache::Impl {
                 std::min<std::size_t>(batch.struct_size, sizeof(staged_batch)));
     staged_batch.cell_matrices = {staged_cells, cell_bytes, XTBLOOM_MEMORY_HOST, 0u};
     staged_batch.periodic_axes = {staged_axes, axes_bytes, XTBLOOM_MEMORY_HOST, 0u};
-    return validate_host_native_lattice_request(staged_batch, error, allow_native_periodic);
+    return validate_host_native_lattice_request(staged_batch, error, allow_native_periodic,
+                                                strain_requested);
   }
 
   xtbloom_status_t reset_request_topology_error_locked(Prepared& current, std::string& error) {
@@ -7376,9 +7478,9 @@ struct Gfn2CudaExecutionCache::Impl {
     return XTBLOOM_STATUS_SUCCESS;
   }
 
-  xtbloom_status_t enqueue_native_lattice_validation_locked(Prepared& current,
-                                                            const xtbloom_batch_t& batch,
-                                                            std::string& error) {
+  xtbloom_status_t enqueue_native_lattice_validation_locked(
+      Prepared& current, const xtbloom_batch_t& batch, const xtbloom_compute_options_t& options,
+      std::string& error) {
     if (batch.struct_size < XTBLOOM_BATCH_V4_SIZE ||
         (batch.cell_matrices.data == nullptr && batch.cell_matrices.size_bytes == 0u &&
          batch.periodic_axes.data == nullptr && batch.periodic_axes.size_bytes == 0u)) {
@@ -7426,6 +7528,13 @@ struct Gfn2CudaExecutionCache::Impl {
          batch.charge_response_matrix.data != nullptr ||
          batch.charge_response_matrix.size_bytes != 0u ||
          (batch.struct_size >= XTBLOOM_BATCH_V3_SIZE && batch.total_interactions != 0))
+            ? 1u
+            : 0u;
+    binding.allow_native_periodic =
+        (options.model == XTBLOOM_MODEL_GFN2_XTB && current.host.key.native_lattice_enabled) ? 1u
+                                                                                             : 0u;
+    binding.require_all_periodic_for_strain =
+        ((options.flags & static_cast<std::uint32_t>(XTBLOOM_COMPUTE_STRAIN_DERIVATIVES)) != 0u)
             ? 1u
             : 0u;
     binding.request_error = state.request_topology_error;
@@ -8272,7 +8381,7 @@ struct Gfn2CudaExecutionCache::Impl {
           native_workspace.repulsion_energies, native_workspace.repulsion_gradients,
           native_workspace.repulsion_strain,
           current.numerical.preprocessing.diagnostics.geometry_system_errors,
-          current.numerical.preprocessing.diagnostics.geometry_device_error, stream);
+          current.numerical.preprocessing.diagnostics.geometry_device_error, execution_stream);
       if (cuda_status != cudaSuccess) {
         error = cuda_error_message("CUDA native periodic short-range post-restore rebuild",
                                    cuda_status);
@@ -8933,8 +9042,10 @@ struct Gfn2CudaExecutionCache::Impl {
     const std::int64_t points = current.host.external.total_point_charges;
     std::int64_t coordinates = 0;
     std::int64_t point_coordinates = 0;
+    std::int64_t strain_components = 0;
     if (!checked_elements(atoms, 3, coordinates) ||
-        !checked_elements(points, 3, point_coordinates)) {
+        !checked_elements(points, 3, point_coordinates) ||
+        !checked_elements(batch_size, 9, strain_components)) {
       error = "CUDA public result extent overflows int64_t";
       return XTBLOOM_STATUS_INTERNAL_ERROR;
     }
@@ -8949,6 +9060,9 @@ struct Gfn2CudaExecutionCache::Impl {
                            : 0u) |
         (((options.flags & XTBLOOM_COMPUTE_DIPOLE_MOMENTS) != 0u)
              ? static_cast<std::uint32_t>(XTBLOOM_RESULT_DIPOLE_MOMENTS)
+             : 0u) |
+        (((options.flags & XTBLOOM_COMPUTE_STRAIN_DERIVATIVES) != 0u)
+             ? static_cast<std::uint32_t>(XTBLOOM_RESULT_STRAIN_DERIVATIVES)
              : 0u);
     const Gfn2PublicResultBridgeDevicePlan plan{
         kGfn2PublicResultBridgeAbiVersion,
@@ -8981,6 +9095,8 @@ struct Gfn2CudaExecutionCache::Impl {
     input.plan_token = token;
     input.dipole_moments = inference.publication_results.dipole_moments;
     input.dipole_moment_elements = inference.publication_results.dipole_moment_elements;
+    input.strain_derivatives = inference.publication_results.strain_derivatives;
+    input.strain_elements = inference.publication_results.strain_elements;
 
     Gfn2PublicResultBridgeDeviceDestinations destinations{};
     Gfn2PublicResultBridgeHostStaging staging{};
@@ -9010,9 +9126,14 @@ struct Gfn2CudaExecutionCache::Impl {
         (options.flags & static_cast<std::uint32_t>(XTBLOOM_COMPUTE_POINT_CHARGE_FORCES)) != 0u;
     const bool dipoles_requested =
         (options.flags & static_cast<std::uint32_t>(XTBLOOM_COMPUTE_DIPOLE_MOMENTS)) != 0u;
+    const bool strain_requested =
+        (options.flags & static_cast<std::uint32_t>(XTBLOOM_COMPUTE_STRAIN_DERIVATIVES)) != 0u;
     const xtbloom_buffer_t absent_output{};
     const auto& dipole_output =
         result.struct_size >= XTBLOOM_BATCH_RESULT_V2_SIZE ? result.dipole_moments : absent_output;
+    const auto& strain_output = result.struct_size >= XTBLOOM_BATCH_RESULT_V3_SIZE
+                                    ? result.strain_derivatives
+                                    : absent_output;
     auto& public_state = current.public_result;
     bind(result.energies, energy_requested ? batch_size : 0, public_state.energies,
          destinations.energies, staging.energies);
@@ -9024,6 +9145,8 @@ struct Gfn2CudaExecutionCache::Impl {
          public_state.point_forces, destinations.point_forces, staging.point_forces);
     bind(dipole_output, dipoles_requested ? 3 * batch_size : 0, public_state.dipole_moments,
          destinations.dipole_moments, staging.dipole_moments);
+    bind(strain_output, strain_requested ? strain_components : 0, public_state.strain_derivatives,
+         destinations.strain_derivatives, staging.strain_derivatives);
     bind(result.scc_iterations, batch_size, public_state.iterations, destinations.iterations,
          staging.iterations);
     bind(result.scc_converged, batch_size, public_state.converged, destinations.converged,
@@ -9250,8 +9373,10 @@ struct Gfn2CudaExecutionCache::Impl {
     const std::int64_t points = current.host.external.total_point_charges;
     std::int64_t coordinates = 0;
     std::int64_t point_coordinates = 0;
+    std::int64_t strain_components = 0;
     if (!checked_elements(atoms, 3, coordinates) ||
-        !checked_elements(points, 3, point_coordinates)) {
+        !checked_elements(points, 3, point_coordinates) ||
+        !checked_elements(batch_size, 9, strain_components)) {
       error = "CUDA public result extent changed after commit acceptance";
       return XTBLOOM_STATUS_INTERNAL_ERROR;
     }
@@ -9265,9 +9390,14 @@ struct Gfn2CudaExecutionCache::Impl {
         (options.flags & static_cast<std::uint32_t>(XTBLOOM_COMPUTE_POINT_CHARGE_FORCES)) != 0u;
     const bool dipoles_requested =
         (options.flags & static_cast<std::uint32_t>(XTBLOOM_COMPUTE_DIPOLE_MOMENTS)) != 0u;
+    const bool strain_requested =
+        (options.flags & static_cast<std::uint32_t>(XTBLOOM_COMPUTE_STRAIN_DERIVATIVES)) != 0u;
     const xtbloom_buffer_t absent_output{};
     const auto& dipole_output =
         result.struct_size >= XTBLOOM_BATCH_RESULT_V2_SIZE ? result.dipole_moments : absent_output;
+    const auto& strain_output = result.struct_size >= XTBLOOM_BATCH_RESULT_V3_SIZE
+                                    ? result.strain_derivatives
+                                    : absent_output;
     auto& public_state = current.public_result;
     const auto commit_host = [](const xtbloom_buffer_t& output, const void* staging_data,
                                 std::int64_t elements, std::size_t element_size) {
@@ -9285,6 +9415,8 @@ struct Gfn2CudaExecutionCache::Impl {
                 point_forces_requested ? point_coordinates : 0, sizeof(double));
     commit_host(dipole_output, public_state.dipole_moments, dipoles_requested ? 3 * batch_size : 0,
                 sizeof(double));
+    commit_host(strain_output, public_state.strain_derivatives,
+                strain_requested ? strain_components : 0, sizeof(double));
     commit_host(result.scc_iterations, public_state.iterations, batch_size, sizeof(std::int32_t));
     commit_host(result.scc_converged, public_state.converged, batch_size, sizeof(std::uint8_t));
     commit_host(result.per_system_status, public_state.system_statuses, batch_size,
@@ -9768,26 +9900,14 @@ xtbloom_status_t execute_restricted_gfn2_cuda_impl(Gfn2CudaExecutionCache& cache
     if (status != XTBLOOM_STATUS_SUCCESS) return status;
     status = implementation.validate_public_request_pointers(batch, options, &result, error);
     if (status != XTBLOOM_STATUS_SUCCESS) return status;
+    const bool strain_requested =
+        (options.flags & static_cast<std::uint32_t>(XTBLOOM_COMPUTE_STRAIN_DERIVATIVES)) != 0u;
     status = implementation.validate_native_lattice_request_sync(
-        batch, error, native_lattice_active(batch) && options.model == XTBLOOM_MODEL_GFN2_XTB);
+        batch, error, native_lattice_active(batch) && options.model == XTBLOOM_MODEL_GFN2_XTB,
+        strain_requested);
     if (status != XTBLOOM_STATUS_SUCCESS) return status;
     status = implementation.ensure_handles(error);
     if (status != XTBLOOM_STATUS_SUCCESS) return status;
-
-    /* The native CUDA force path already computes the individual periodic
-     * derivative tuples, but its internal publication ABI predates the
-     * ABI-v3 strain outlet.  Keep ordinary native requests on the CUDA graph;
-     * route only an explicit strain request through the validated CPU periodic
-     * bridge until the device strain aggregate is exposed end to end. */
-    const bool native_periodic_strain_request =
-        native_lattice_active(batch) && options.model == XTBLOOM_MODEL_GFN2_XTB &&
-        (options.flags & static_cast<std::uint32_t>(XTBLOOM_COMPUTE_STRAIN_DERIVATIVES)) != 0u;
-    if (native_periodic_strain_request) {
-      status = cache.validate_scc_benchmark_cpu_bridge(error);
-      if (status != XTBLOOM_STATUS_SUCCESS) return status;
-      return implementation.execute_native_periodic_cpu_bridge_locked(
-          batch, options, result, require_prepared_topology, error);
-    }
 
     const Gfn2CudaTopologyStagingDiagnostic staged =
         implementation.topology_staging.stage_and_validate(batch, error);
@@ -10095,34 +10215,12 @@ xtbloom_status_t enqueue_restricted_gfn2_cuda_impl(
       status = implementation.ensure_handles(error);
       if (status != XTBLOOM_STATUS_SUCCESS) return status;
 
-      /* The internal CUDA publication image still does not carry the full
-       * ABI-v3 native-periodic result suffix, and fixed-topology comparison
-       * for the in-progress native plan is not yet a valid asynchronous
-       * submission.  Route every native-periodic async request through the
-       * validated CPU reference worker until the native publication/Graph
-       * path exposes those semantics end to end.  Molecular requests retain
-       * the normal stream-ordered CUDA path. */
-      const bool native_periodic_request =
-          native_lattice_active(batch) && options.model == XTBLOOM_MODEL_GFN2_XTB;
-      const bool native_periodic_bridge_allowed =
-          native_periodic_request && (!require_prepared_topology ||
-                                      (implementation.prepared != nullptr &&
-                                       implementation.prepared->host.key.native_lattice_enabled));
-      if (native_periodic_bridge_allowed) {
-        std::shared_ptr<Gfn2CudaExecutionCache::Impl::NativePeriodicAsyncState> bridge_state;
-        try {
-          bridge_state = std::make_shared<Gfn2CudaExecutionCache::Impl::NativePeriodicAsyncState>();
-        } catch (const std::bad_alloc&) {
-          error = "failed to allocate native periodic CUDA bridge state";
-          return XTBLOOM_STATUS_ALLOCATION_FAILED;
-        }
-        status = implementation.enqueue_native_periodic_cpu_bridge_locked(
-            batch, options, result, require_prepared_topology, *bridge_state, error);
-        if (status != XTBLOOM_STATUS_SUCCESS) return status;
-        implementation.active_periodic_bridge_probe.store(bridge_state.get(),
-                                                          std::memory_order_release);
-        implementation.active_request.native_periodic_async = std::move(bridge_state);
-        return XTBLOOM_STATUS_SUCCESS;
+      const bool strain_requested =
+          (options.flags & static_cast<std::uint32_t>(XTBLOOM_COMPUTE_STRAIN_DERIVATIVES)) != 0u;
+      if (strain_requested &&
+          (!native_lattice_active(batch) || options.model != XTBLOOM_MODEL_GFN2_XTB)) {
+        error = "native-periodic strain derivatives require native XYZ periodic GFN2 descriptors";
+        return XTBLOOM_STATUS_NOT_IMPLEMENTED;
       }
 
       const Gfn2CudaSccStartMode start_mode = public_scc_start_mode(options);
@@ -10211,6 +10309,10 @@ xtbloom_status_t enqueue_restricted_gfn2_cuda_impl(
         return XTBLOOM_STATUS_INVALID_ARGUMENT;
       }
       if (!require_prepared_topology && working == nullptr) {
+        status = implementation.validate_native_lattice_request_sync(
+            batch, error, native_lattice_active(batch) && options.model == XTBLOOM_MODEL_GFN2_XTB,
+            strain_requested);
+        if (status != XTBLOOM_STATUS_SUCCESS) return status;
         const Gfn2CudaTopologyStagingDiagnostic staged =
             implementation.topology_staging.stage_and_validate(batch, error);
         if (!staged.success()) return staged.status;
@@ -10295,7 +10397,8 @@ xtbloom_status_t enqueue_restricted_gfn2_cuda_impl(
       /* Fixed-topology comparison above owns the one request-error reset. The
        * lattice gate appends a priority code with atomicMax so
        * a topology mismatch remains the most specific eventual diagnostic. */
-      status = implementation.enqueue_native_lattice_validation_locked(*working, batch, error);
+      status =
+          implementation.enqueue_native_lattice_validation_locked(*working, batch, options, error);
       if (status != XTBLOOM_STATUS_SUCCESS) return fail_submitted(status);
 #if defined(XTBLOOM_CUDA_TEST_HOOKS)
       if (consume_execution_test_fault(Gfn2CudaExecutionTestFault::kUnknownRequestValidationCode)) {
@@ -11007,8 +11110,11 @@ xtbloom_status_t Gfn2CudaExecutionCache::prepare_topology_only(
     if (status != XTBLOOM_STATUS_SUCCESS) return status;
     status = impl_->validate_public_request_pointers(batch, options, nullptr, error);
     if (status != XTBLOOM_STATUS_SUCCESS) return status;
+    const bool strain_requested =
+        (options.flags & static_cast<std::uint32_t>(XTBLOOM_COMPUTE_STRAIN_DERIVATIVES)) != 0u;
     status = impl_->validate_native_lattice_request_sync(
-        batch, error, native_lattice_active(batch) && options.model == XTBLOOM_MODEL_GFN2_XTB);
+        batch, error, native_lattice_active(batch) && options.model == XTBLOOM_MODEL_GFN2_XTB,
+        strain_requested);
     if (status != XTBLOOM_STATUS_SUCCESS) return status;
     status = impl_->ensure_handles(error);
     if (status != XTBLOOM_STATUS_SUCCESS) return status;

@@ -2,7 +2,6 @@
 // xtbloom's CUDA/MKL additional permission is in CUDA_MKL_LINKING_EXCEPTION.
 
 #include <cuda_runtime_api.h>
-#include <stdio.h>
 
 #include <array>
 #include <cmath>
@@ -229,69 +228,6 @@ __device__ double smooth_shape_derivative(double delta) {
   return -30.0 * x * x * (1.0 - x) * (1.0 - x) / kWignerToleranceSquared;
 }
 
-__device__ bool wsc_summary(const Gfn2NativePeriodicMultipoleDeviceBatch& batch,
-                            std::int64_t system, const double rij[3], bool self, double& minimum,
-                            double& shape_sum, double reference[3], double sum_gradient[3],
-                            double sum_strain[9], std::uint32_t* system_errors) {
-  const std::int64_t begin = batch.direct_translation_offsets[system];
-  const std::int64_t end = batch.direct_translation_offsets[system + 1];
-  /* Keep the device code independent of the optional CUDART_INF macro. */
-  minimum = __longlong_as_double(0x7ff0000000000000ULL);
-  for (std::int64_t translation = begin; translation < end; ++translation) {
-    double vector[3]{};
-    double squared = 0.0;
-    if (!candidate_vector(batch, system, rij, self, translation, vector, squared)) continue;
-    if (squared < minimum) minimum = squared;
-  }
-  if (!isfinite(minimum)) return fail_system(system_errors, system, DeviceError::kCoincidentImage);
-
-  shape_sum = 0.0;
-  for (std::int64_t translation = begin; translation < end; ++translation) {
-    double vector[3]{};
-    double squared = 0.0;
-    if (!candidate_vector(batch, system, rij, self, translation, vector, squared)) continue;
-    shape_sum += smooth_shape(fmax(0.0, squared - minimum));
-  }
-  if (!(shape_sum > 0.0) || !isfinite(shape_sum))
-    return fail_system(system_errors, system, DeviceError::kNonfiniteArithmetic);
-
-  bool found_reference = false;
-  for (std::int64_t translation = begin; translation < end; ++translation) {
-    double vector[3]{};
-    double squared = 0.0;
-    if (!candidate_vector(batch, system, rij, self, translation, vector, squared)) continue;
-    if (squared == minimum) {
-      reference[0] = vector[0];
-      reference[1] = vector[1];
-      reference[2] = vector[2];
-      found_reference = true;
-      break;
-    }
-  }
-  if (!found_reference)
-    return fail_system(system_errors, system, DeviceError::kNonfiniteArithmetic);
-  for (int axis = 0; axis < 3; ++axis) sum_gradient[axis] = 0.0;
-  for (int component = 0; component < 9; ++component) sum_strain[component] = 0.0;
-  for (std::int64_t translation = begin; translation < end; ++translation) {
-    double vector[3]{};
-    double squared = 0.0;
-    if (!candidate_vector(batch, system, rij, self, translation, vector, squared)) continue;
-    const double delta = fmax(0.0, squared - minimum);
-    const double derivative = smooth_shape_derivative(delta);
-    const double difference[3] = {vector[0] - reference[0], vector[1] - reference[1],
-                                  vector[2] - reference[2]};
-    for (int axis = 0; axis < 3; ++axis) sum_gradient[axis] += derivative * 2.0 * difference[axis];
-    for (int row = 0; row < 3; ++row) {
-      for (int column = 0; column < 3; ++column) {
-        sum_strain[row * 3 + column] +=
-            derivative * 2.0 * (vector[row] * vector[column] - reference[row] * reference[column]);
-      }
-    }
-  }
-  return isfinite(shape_sum) && isfinite(sum_gradient[0]) && isfinite(sum_gradient[1]) &&
-         isfinite(sum_gradient[2]);
-}
-
 __device__ bool wsc_image(const Gfn2NativePeriodicMultipoleDeviceBatch& batch, std::int64_t system,
                           const double rij[3], bool self, std::int64_t translation_index,
                           double minimum, double shape_sum, const double reference[3],
@@ -322,15 +258,172 @@ __device__ bool wsc_image(const Gfn2NativePeriodicMultipoleDeviceBatch& batch, s
          isfinite(weight_gradient[2]);
 }
 
-__device__ bool matrix_terms(const Gfn2NativePeriodicMultipoleDeviceBatch& batch,
-                             std::int64_t system, const double vector[3], double radius,
-                             double alpha, double volume, MultipoleTerms& result) {
-  result = {};
+constexpr int kThreadsPerBlock = 128;
+constexpr int kReduceStride = 18;
+constexpr int kMaxCachedActiveWsc = 64;
+
+__device__ void reduce_shared_block(double* shared_reduce, int count) {
+  const int tid = static_cast<int>(threadIdx.x);
+  __syncthreads();
+  for (int stride = kThreadsPerBlock / 2; stride > 0; stride >>= 1) {
+    if (tid < stride) {
+      double* dst = shared_reduce + tid * kReduceStride;
+      const double* src = shared_reduce + (tid + stride) * kReduceStride;
+      for (int k = 0; k < count; ++k) dst[k] += src[k];
+    }
+    __syncthreads();
+  }
+}
+
+/* Parallel Wigner-Seitz image summary and active-image collector.  Direct
+ * translation lists can hold thousands of lattice vectors while only a handful
+ * fall inside the smoothing window (delta < kWignerToleranceSquared); collecting
+ * those active indices in parallel avoids thousands of serial scans per pair. */
+__device__ bool wsc_collect_active_block(const Gfn2NativePeriodicMultipoleDeviceBatch& batch,
+                                         std::int64_t system, const double rij[3], bool self,
+                                         double* shared_reduce, std::int64_t* shared_ref_idx,
+                                         int* shared_active_count, std::int64_t* shared_active_list,
+                                         double& minimum, double& shape_sum, double reference[3],
+                                         double sum_gradient[3], double sum_strain[9],
+                                         std::uint32_t* system_errors) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const std::int64_t begin = batch.direct_translation_offsets[system];
+  const std::int64_t end = batch.direct_translation_offsets[system + 1];
+
+  double local_min = __longlong_as_double(0x7ff0000000000000LL);
+  for (std::int64_t translation = begin + tid; translation < end; translation += blockDim.x) {
+    double vector[3]{};
+    double squared = 0.0;
+    if (!candidate_vector(batch, system, rij, self, translation, vector, squared)) continue;
+    if (squared < local_min) local_min = squared;
+  }
+  shared_reduce[tid] = local_min;
+  __syncthreads();
+  for (int stride = kThreadsPerBlock / 2; stride > 0; stride >>= 1) {
+    if (tid < stride) {
+      if (shared_reduce[tid + stride] < shared_reduce[tid]) {
+        shared_reduce[tid] = shared_reduce[tid + stride];
+      }
+    }
+    __syncthreads();
+  }
+  minimum = shared_reduce[0];
+  __syncthreads();
+  if (!isfinite(minimum)) {
+    if (tid == 0) (void)fail_system(system_errors, system, DeviceError::kCoincidentImage);
+    return false;
+  }
+
+  double local_shape = 0.0;
+  std::int64_t local_ref = kMaxInt64;
+  for (std::int64_t translation = begin + tid; translation < end; translation += blockDim.x) {
+    double vector[3]{};
+    double squared = 0.0;
+    if (!candidate_vector(batch, system, rij, self, translation, vector, squared)) continue;
+    const double delta = fmax(0.0, squared - minimum);
+    if (delta < kWignerToleranceSquared) {
+      local_shape += smooth_shape(delta);
+    }
+    if (squared == minimum && translation < local_ref) {
+      local_ref = translation;
+    }
+  }
+  shared_reduce[tid] = local_shape;
+  shared_ref_idx[tid] = local_ref;
+  __syncthreads();
+  for (int stride = kThreadsPerBlock / 2; stride > 0; stride >>= 1) {
+    if (tid < stride) {
+      shared_reduce[tid] += shared_reduce[tid + stride];
+      if (shared_ref_idx[tid + stride] < shared_ref_idx[tid]) {
+        shared_ref_idx[tid] = shared_ref_idx[tid + stride];
+      }
+    }
+    __syncthreads();
+  }
+  shape_sum = shared_reduce[0];
+  const std::int64_t ref_idx = shared_ref_idx[0];
+  __syncthreads();
+  if (!(shape_sum > 0.0) || !isfinite(shape_sum) || ref_idx == kMaxInt64) {
+    if (tid == 0) (void)fail_system(system_errors, system, DeviceError::kNonfiniteArithmetic);
+    return false;
+  }
+
+  double ref_squared = 0.0;
+  (void)candidate_vector(batch, system, rij, self, ref_idx, reference, ref_squared);
+  if (tid == 0) *shared_active_count = 0;
+  __syncthreads();
+
+  double local_grad[3] = {0.0, 0.0, 0.0};
+  double local_strain[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  for (std::int64_t translation = begin + tid; translation < end; translation += blockDim.x) {
+    double vector[3]{};
+    double squared = 0.0;
+    if (!candidate_vector(batch, system, rij, self, translation, vector, squared)) continue;
+    const double delta = fmax(0.0, squared - minimum);
+    if (delta >= kWignerToleranceSquared) continue;
+    const double shape = smooth_shape(delta);
+    const double derivative = smooth_shape_derivative(delta);
+    const double difference[3] = {vector[0] - reference[0], vector[1] - reference[1],
+                                  vector[2] - reference[2]};
+    for (int axis = 0; axis < 3; ++axis) local_grad[axis] += derivative * 2.0 * difference[axis];
+    for (int row = 0; row < 3; ++row) {
+      for (int column = 0; column < 3; ++column) {
+        local_strain[row * 3 + column] +=
+            derivative * 2.0 * (vector[row] * vector[column] - reference[row] * reference[column]);
+      }
+    }
+    if (shape > 0.0) {
+      const int slot = atomicAdd(shared_active_count, 1);
+      if (slot < kMaxCachedActiveWsc) {
+        shared_active_list[slot] = translation;
+      }
+    }
+  }
+  double* slot = shared_reduce + tid * kReduceStride;
+  for (int axis = 0; axis < 3; ++axis) slot[axis] = local_grad[axis];
+  for (int component = 0; component < 9; ++component) slot[3 + component] = local_strain[component];
+  reduce_shared_block(shared_reduce, 12);
+
+  for (int axis = 0; axis < 3; ++axis) sum_gradient[axis] = shared_reduce[axis];
+  for (int component = 0; component < 9; ++component)
+    sum_strain[component] = shared_reduce[3 + component];
+  if (tid == 0) {
+    const int count = *shared_active_count;
+    if (count > 1 && count <= kMaxCachedActiveWsc) {
+      for (int i = 1; i < count; ++i) {
+        const std::int64_t key = shared_active_list[i];
+        int j = i - 1;
+        while (j >= 0 && shared_active_list[j] > key) {
+          shared_active_list[j + 1] = shared_active_list[j];
+          --j;
+        }
+        shared_active_list[j + 1] = key;
+      }
+    }
+  }
+  __syncthreads();
+  bool finite = isfinite(shape_sum) && isfinite(sum_gradient[0]) && isfinite(sum_gradient[1]) &&
+                isfinite(sum_gradient[2]);
+  for (int component = 0; component < 9; ++component) {
+    if (!isfinite(sum_strain[component])) finite = false;
+  }
+  if (!finite) {
+    if (tid == 0) (void)fail_system(system_errors, system, DeviceError::kNonfiniteArithmetic);
+    return false;
+  }
+  return true;
+}
+
+__device__ bool matrix_terms_block(const Gfn2NativePeriodicMultipoleDeviceBatch& batch,
+                                   std::int64_t system, const double vector[3], double radius,
+                                   double alpha, double volume, double* shared_reduce,
+                                   MultipoleTerms& result) {
+  MultipoleTerms local{};
   const double alpha_squared = alpha * alpha;
   const std::int64_t direct_begin = batch.direct_translation_offsets[system];
   const std::int64_t direct_end = batch.direct_translation_offsets[system + 1];
-  for (std::int64_t translation_index = direct_begin; translation_index < direct_end;
-       ++translation_index) {
+  for (std::int64_t translation_index = direct_begin + threadIdx.x; translation_index < direct_end;
+       translation_index += blockDim.x) {
     const auto& translation = batch.direct_translations[translation_index];
     const double value[3] = {vector[0] + translation.cartesian[0],
                              vector[1] + translation.cartesian[1],
@@ -354,25 +447,25 @@ __device__ bool matrix_terms(const Gfn2NativePeriodicMultipoleDeviceBatch& batch
     const double sd_kernel = damping3 * inverse_cubed + e1;
     const double dd_diagonal = damping5 * inverse_cubed + e1;
     const double dd_tensor = damping5 * inverse_fifth + e2;
-    for (int axis = 0; axis < 3; ++axis) result.sd[axis] += value[axis] * sd_kernel;
-    for (int axis = 0; axis < 3; ++axis) result.dd[axis * 3 + axis] += dd_diagonal;
+    for (int axis = 0; axis < 3; ++axis) local.sd[axis] += value[axis] * sd_kernel;
+    for (int axis = 0; axis < 3; ++axis) local.dd[axis * 3 + axis] += dd_diagonal;
     for (int row = 0; row < 3; ++row)
       for (int column = 0; column < 3; ++column)
-        result.dd[row * 3 + column] -= 3.0 * value[row] * value[column] * dd_tensor;
+        local.dd[row * 3 + column] -= 3.0 * value[row] * value[column] * dd_tensor;
     double packed[6]{};
     packed_outer3(value, dd_tensor, packed);
-    add_scaled6(result.sq, packed);
+    add_scaled6(local.sq, packed);
     const double trace = dd_diagonal / 3.0;
-    result.sq[0] -= trace;
-    result.sq[2] -= trace;
-    result.sq[5] -= trace;
+    local.sq[0] -= trace;
+    local.sq[2] -= trace;
+    local.sq[5] -= trace;
   }
 
   const double factor = 4.0 * kPi / volume;
   const std::int64_t reciprocal_begin = batch.reciprocal_translation_offsets[system];
   const std::int64_t reciprocal_end = batch.reciprocal_translation_offsets[system + 1];
-  for (std::int64_t translation_index = reciprocal_begin; translation_index < reciprocal_end;
-       ++translation_index) {
+  for (std::int64_t translation_index = reciprocal_begin + threadIdx.x;
+       translation_index < reciprocal_end; translation_index += blockDim.x) {
     const auto& translation = batch.reciprocal_translations[translation_index];
     const double g[3] = {translation.cartesian[0], translation.cartesian[1],
                          translation.cartesian[2]};
@@ -382,35 +475,51 @@ __device__ bool matrix_terms(const Gfn2NativePeriodicMultipoleDeviceBatch& batch
     const double phase = dot3(vector, g);
     const double sine = sin(phase) * exponential;
     const double cosine = cos(phase) * exponential;
-    for (int axis = 0; axis < 3; ++axis) result.sd[axis] += g[axis] * sine;
+    for (int axis = 0; axis < 3; ++axis) local.sd[axis] += g[axis] * sine;
     for (int row = 0; row < 3; ++row)
       for (int column = 0; column < 3; ++column)
-        result.dd[row * 3 + column] += g[row] * g[column] * cosine;
+        local.dd[row * 3 + column] += g[row] * g[column] * cosine;
     double packed[6]{};
     packed_outer3(g, -cosine / 3.0, packed);
-    add_scaled6(result.sq, packed);
+    add_scaled6(local.sq, packed);
   }
-  for (int component = 0; component < 3; ++component)
-    if (!isfinite(result.sd[component])) return false;
-  for (int component = 0; component < 9; ++component)
-    if (!isfinite(result.dd[component])) return false;
-  for (int component = 0; component < 6; ++component)
-    if (!isfinite(result.sq[component])) return false;
-  return true;
+
+  double* slot = shared_reduce + static_cast<int>(threadIdx.x) * kReduceStride;
+  for (int k = 0; k < 3; ++k) slot[k] = local.sd[k];
+  for (int k = 0; k < 9; ++k) slot[3 + k] = local.dd[k];
+  for (int k = 0; k < 6; ++k) slot[12 + k] = local.sq[k];
+  reduce_shared_block(shared_reduce, 18);
+
+  bool finite = true;
+  for (int k = 0; k < 3; ++k) {
+    result.sd[k] = shared_reduce[k];
+    finite = finite && isfinite(result.sd[k]);
+  }
+  for (int k = 0; k < 9; ++k) {
+    result.dd[k] = shared_reduce[3 + k];
+    finite = finite && isfinite(result.dd[k]);
+  }
+  for (int k = 0; k < 6; ++k) {
+    result.sq[k] = shared_reduce[12 + k];
+    finite = finite && isfinite(result.sq[k]);
+  }
+  __syncthreads();
+  return finite;
 }
 
-__device__ bool derivative_terms(const Gfn2NativePeriodicMultipoleDeviceBatch& batch,
-                                 std::int64_t system, const double rij[3], double qi, double qj,
-                                 const double mi[3], const double mj[3], const double ti[6],
-                                 const double tj[6], double radius, double alpha, double volume,
-                                 MultipoleDerivatives& result) {
-  result = {};
+__device__ bool derivative_terms_block(const Gfn2NativePeriodicMultipoleDeviceBatch& batch,
+                                       std::int64_t system, const double rij[3], double qi,
+                                       double qj, const double mi[3], const double mj[3],
+                                       const double ti[6], const double tj[6], double radius,
+                                       double alpha, double volume, double* shared_reduce,
+                                       MultipoleDerivatives& result) {
+  MultipoleDerivatives local{};
   const double alpha_squared = alpha * alpha;
   double outer_value[9]{};
   const std::int64_t direct_begin = batch.direct_translation_offsets[system];
   const std::int64_t direct_end = batch.direct_translation_offsets[system + 1];
-  for (std::int64_t translation_index = direct_begin; translation_index < direct_end;
-       ++translation_index) {
+  for (std::int64_t translation_index = direct_begin + threadIdx.x; translation_index < direct_end;
+       translation_index += blockDim.x) {
     const auto& translation = batch.direct_translations[translation_index];
     const double vector[3] = {rij[0] + translation.cartesian[0], rij[1] + translation.cartesian[1],
                               rij[2] + translation.cartesian[2]};
@@ -455,14 +564,14 @@ __device__ bool derivative_terms(const Gfn2NativePeriodicMultipoleDeviceBatch& b
     for (int k = 0; k < 3; ++k)
       for (int a = 0; a < 3; ++a)
         g_sd[k] += qj * tab[a * 3 + k] * mi[a] - qi * tab[a * 3 + k] * mj[a];
-    result.radius += 3.0 * charge_dipole_difference * g_gfn2_global.multipole_dmp3 * damping3 * g3 *
-                     (damping3 / radius) * (radius * inverse) * (radius * inverse) *
-                     (radius * inverse);
-    add_scaled3(result.gradient, g_sd);
+    local.radius += 3.0 * charge_dipole_difference * g_gfn2_global.multipole_dmp3 * damping3 * g3 *
+                    (damping3 / radius) * (radius * inverse) * (radius * inverse) *
+                    (radius * inverse);
+    add_scaled3(local.gradient, g_sd);
     outer3(vector, g_sd, outer_value);
-    add_scaled9(result.strain, outer_value, -0.5);
+    add_scaled9(local.strain, outer_value, -0.5);
     outer3(g_sd, vector, outer_value);
-    add_scaled9(result.strain, outer_value, -0.5);
+    add_scaled9(local.strain, outer_value, -0.5);
 
     const double dipole_dot = dot3(mj, mi);
     const double dipole_i_projection = dot3(mi, vector);
@@ -490,14 +599,14 @@ __device__ bool derivative_terms(const Gfn2NativePeriodicMultipoleDeviceBatch& b
     for (int k = 0; k < 3; ++k)
       for (int a = 0; a < 3; ++a)
         for (int b = 0; b < 3; ++b) g_dd[k] += mi[a] * tabc[b][a][k] * mj[b];
-    result.radius += 3.0 * dipole_energy * g_gfn2_global.multipole_dmp5 * damping5 * g5 *
-                     (damping5 / radius) * (radius * inverse) * (radius * inverse) *
-                     (radius * inverse) * (radius * inverse);
-    add_scaled3(result.gradient, g_dd);
+    local.radius += 3.0 * dipole_energy * g_gfn2_global.multipole_dmp5 * damping5 * g5 *
+                    (damping5 / radius) * (radius * inverse) * (radius * inverse) *
+                    (radius * inverse) * (radius * inverse);
+    add_scaled3(local.gradient, g_dd);
     outer3(vector, g_dd, outer_value);
-    add_scaled9(result.strain, outer_value, -0.5);
+    add_scaled9(local.strain, outer_value, -0.5);
     outer3(g_dd, vector, outer_value);
-    add_scaled9(result.strain, outer_value, -0.5);
+    add_scaled9(local.strain, outer_value, -0.5);
 
     double tensor[6]{};
     for (int component = 0; component < 6; ++component)
@@ -523,19 +632,21 @@ __device__ bool derivative_terms(const Gfn2NativePeriodicMultipoleDeviceBatch& b
                                  2.0 * tabc[2][1][k] * ti[4] + tabc[2][2][k] * ti[5];
       g_sq[k] += (-qi * tj_contract - qj * ti_contract) / 3.0;
     }
-    result.radius += quadrupole_energy * 3.0 * g_gfn2_global.multipole_dmp5 * damping5 * g5 *
-                     (damping5 / radius) * (radius * inverse) * (radius * inverse) *
-                     (radius * inverse) * (radius * inverse);
-    add_scaled3(result.gradient, g_sq);
+    local.radius += quadrupole_energy * 3.0 * g_gfn2_global.multipole_dmp5 * damping5 * g5 *
+                    (damping5 / radius) * (radius * inverse) * (radius * inverse) *
+                    (radius * inverse) * (radius * inverse);
+    add_scaled3(local.gradient, g_sq);
     outer3(vector, g_sq, outer_value);
-    add_scaled9(result.strain, outer_value, -0.5);
+    add_scaled9(local.strain, outer_value, -0.5);
     outer3(g_sq, vector, outer_value);
-    add_scaled9(result.strain, outer_value, -0.5);
+    add_scaled9(local.strain, outer_value, -0.5);
   }
 
   const double factor = 4.0 * kPi / volume;
-  for (std::int64_t translation_index = batch.reciprocal_translation_offsets[system];
-       translation_index < batch.reciprocal_translation_offsets[system + 1]; ++translation_index) {
+  const std::int64_t reciprocal_begin = batch.reciprocal_translation_offsets[system];
+  const std::int64_t reciprocal_end = batch.reciprocal_translation_offsets[system + 1];
+  for (std::int64_t translation_index = reciprocal_begin + threadIdx.x;
+       translation_index < reciprocal_end; translation_index += blockDim.x) {
     const auto& translation = batch.reciprocal_translations[translation_index];
     const double g[3] = {translation.cartesian[0], translation.cartesian[1],
                          translation.cartesian[2]};
@@ -548,7 +659,7 @@ __device__ bool derivative_terms(const Gfn2NativePeriodicMultipoleDeviceBatch& b
     const double dpiqj = dot3(g, mi) * qj;
     const double qidpj = dot3(g, mj) * qi;
     const double difference = dpiqj - qidpj;
-    for (int axis = 0; axis < 3; ++axis) result.gradient[axis] -= g[axis] * cosine * difference;
+    for (int axis = 0; axis < 3; ++axis) local.gradient[axis] -= g[axis] * cosine * difference;
 
     double kernel[9]{};
     const double factor_value = 2.0 / g2 + 0.5 / alpha_squared;
@@ -560,7 +671,7 @@ __device__ bool derivative_terms(const Gfn2NativePeriodicMultipoleDeviceBatch& b
     kernel[0] -= 1.0;
     kernel[4] -= 1.0;
     kernel[8] -= 1.0;
-    add_scaled9(result.strain, kernel, sine * difference);
+    add_scaled9(local.strain, kernel, sine * difference);
 
     double charge_dipole[3] = {mi[0] * qj - mj[0] * qi, mi[1] * qj - mj[1] * qi,
                                mi[2] * qj - mj[2] * qi};
@@ -568,12 +679,12 @@ __device__ bool derivative_terms(const Gfn2NativePeriodicMultipoleDeviceBatch& b
     outer3(g, charge_dipole, charge_dipole_outer);
     outer3(charge_dipole, g, outer_value);
     add_scaled9(charge_dipole_outer, outer_value);
-    add_scaled9(result.strain, charge_dipole_outer, -0.5 * sine);
+    add_scaled9(local.strain, charge_dipole_outer, -0.5 * sine);
 
     const double dipole_i_projection = dot3(mi, g);
     const double dipole_j_projection = dot3(mj, g);
     for (int axis = 0; axis < 3; ++axis)
-      result.gradient[axis] += g[axis] * sine * dipole_i_projection * dipole_j_projection;
+      local.gradient[axis] += g[axis] * sine * dipole_i_projection * dipole_j_projection;
     double dipole_linear[3] = {mi[0] * dipole_j_projection + mj[0] * dipole_i_projection,
                                mi[1] * dipole_j_projection + mj[1] * dipole_i_projection,
                                mi[2] * dipole_j_projection + mj[2] * dipole_i_projection};
@@ -581,8 +692,8 @@ __device__ bool derivative_terms(const Gfn2NativePeriodicMultipoleDeviceBatch& b
     outer3(g, dipole_linear, dipole_outer);
     outer3(dipole_linear, g, outer_value);
     add_scaled9(dipole_outer, outer_value);
-    add_scaled9(result.strain, kernel, cosine * dipole_i_projection * dipole_j_projection);
-    add_scaled9(result.strain, dipole_outer, -0.5 * cosine);
+    add_scaled9(local.strain, kernel, cosine * dipole_i_projection * dipole_j_projection);
+    add_scaled9(local.strain, dipole_outer, -0.5 * cosine);
 
     const double qiqpj = qi * quadrupole_scalar(tj, g);
     const double qpiqj = qj * quadrupole_scalar(ti, g);
@@ -591,8 +702,8 @@ __device__ bool derivative_terms(const Gfn2NativePeriodicMultipoleDeviceBatch& b
     quadrupole_vector(ti, g, ti_vector);
     const double charge_quadrupole = qiqpj + qpiqj;
     for (int axis = 0; axis < 3; ++axis)
-      result.gradient[axis] -= g[axis] * sine * charge_quadrupole / 3.0;
-    add_scaled9(result.strain, kernel, -cosine * charge_quadrupole / 3.0);
+      local.gradient[axis] -= g[axis] * sine * charge_quadrupole / 3.0;
+    add_scaled9(local.strain, kernel, -cosine * charge_quadrupole / 3.0);
     const double quad_linear[3] = {qi * tj_vector[0] + qj * ti_vector[0],
                                    qi * tj_vector[1] + qj * ti_vector[1],
                                    qi * tj_vector[2] + qj * ti_vector[2]};
@@ -600,14 +711,27 @@ __device__ bool derivative_terms(const Gfn2NativePeriodicMultipoleDeviceBatch& b
     outer3(g, quad_linear, quad_outer);
     outer3(quad_linear, g, outer_value);
     add_scaled9(quad_outer, outer_value);
-    add_scaled9(result.strain, quad_outer, cosine / 3.0);
+    add_scaled9(local.strain, quad_outer, cosine / 3.0);
   }
-  if (!isfinite(result.radius)) return false;
-  for (int component = 0; component < 3; ++component)
-    if (!isfinite(result.gradient[component])) return false;
-  for (int component = 0; component < 9; ++component)
-    if (!isfinite(result.strain[component])) return false;
-  return true;
+
+  double* slot = shared_reduce + static_cast<int>(threadIdx.x) * kReduceStride;
+  slot[0] = local.radius;
+  for (int k = 0; k < 3; ++k) slot[1 + k] = local.gradient[k];
+  for (int k = 0; k < 9; ++k) slot[4 + k] = local.strain[k];
+  reduce_shared_block(shared_reduce, 13);
+
+  result.radius = shared_reduce[0];
+  bool finite = isfinite(result.radius);
+  for (int k = 0; k < 3; ++k) {
+    result.gradient[k] = shared_reduce[1 + k];
+    finite = finite && isfinite(result.gradient[k]);
+  }
+  for (int k = 0; k < 9; ++k) {
+    result.strain[k] = shared_reduce[4 + k];
+    finite = finite && isfinite(result.strain[k]);
+  }
+  __syncthreads();
+  return finite;
 }
 
 __device__ double pair_energy(double qi, double qj, const double mi[3], const double mj[3],
@@ -724,256 +848,386 @@ __global__ void native_periodic_multipole_kernel(
     double* dipole_potentials, double* quadrupole_potentials, double* energies, double* gradients,
     double* strain, double* coordination_adjoint, std::uint32_t* system_errors,
     std::uint32_t* device_error) {
-  if (threadIdx.x != 0) return;
   const std::int64_t system = static_cast<std::int64_t>(blockIdx.x);
   if (system >= batch.topology.batch_size) return;
   if (batch.active_mask != nullptr && batch.active_mask[system] == 0u) return;
-  if (batch.active_mask != nullptr && batch.active_mask[system] == 0u) return;
 
-  const std::int64_t atom_begin = batch.topology.atom_offsets[system];
-  const std::int64_t atom_end = batch.topology.atom_offsets[system + 1];
-  const std::int64_t atom_count = atom_end - atom_begin;
-  const std::int64_t matrix_begin = batch.matrix_offsets[system];
-  const std::int64_t matrix_end = batch.matrix_offsets[system + 1];
-  const std::int64_t direct_begin = batch.direct_translation_offsets[system];
-  const std::int64_t direct_end = batch.direct_translation_offsets[system + 1];
-  const std::int64_t reciprocal_begin = batch.reciprocal_translation_offsets[system];
-  const std::int64_t reciprocal_end = batch.reciprocal_translation_offsets[system + 1];
-  std::int64_t expected_matrix_elements = 0;
-  const bool matrix_count_safe =
-      atom_count >= 0 && (atom_count == 0 || atom_count <= kMaxInt64 / atom_count);
-  if (matrix_count_safe) expected_matrix_elements = atom_count * atom_count;
-  if (atom_begin < 0 || atom_begin > atom_end || atom_end > batch.topology.total_atoms ||
-      matrix_begin < 0 || matrix_begin > matrix_end || matrix_end > batch.matrix_elements ||
-      direct_begin < 0 || direct_begin > direct_end ||
-      direct_end > batch.direct_translation_elements || reciprocal_begin < 0 ||
-      reciprocal_begin > reciprocal_end || reciprocal_end > batch.reciprocal_translation_elements ||
-      !matrix_count_safe || matrix_end - matrix_begin != expected_matrix_elements ||
-      batch.topology.periodic_axes[system] != XTBLOOM_PERIODIC_AXES_XYZ) {
-    record_system_error(system_errors, system, DeviceError::kInvalidOffsets);
-    record_device_error(device_error, DeviceError::kInvalidTopology);
-    return;
-  }
+  __shared__ double shared_reduce[kThreadsPerBlock * kReduceStride];
+  __shared__ std::int64_t shared_ref_idx[kThreadsPerBlock];
+  __shared__ std::int64_t shared_active_list[kMaxCachedActiveWsc];
+  __shared__ int shared_active_count;
+  __shared__ int shared_ok;
+  __shared__ int shared_active;
+  __shared__ std::int64_t shared_atom_begin;
+  __shared__ std::int64_t shared_atom_count;
+  __shared__ std::int64_t shared_matrix_begin;
+  __shared__ std::int64_t shared_direct_begin;
+  __shared__ std::int64_t shared_direct_end;
+  __shared__ double shared_alpha;
+  __shared__ double shared_volume;
+  __shared__ double shared_radius;
+  __shared__ double shared_vector[3];
+  __shared__ double shared_weight;
+  __shared__ double shared_weight_gradient[3];
+  __shared__ double shared_weight_strain[9];
 
-  const double alpha = batch.alphas[system];
-  const double volume = batch.volumes[system];
-  if (!(alpha > 0.0) || !isfinite(alpha)) {
-    record_system_error(system_errors, system, DeviceError::kInvalidAlpha);
-    return;
-  }
-  if (!(volume > 0.0) || !isfinite(volume)) {
-    record_system_error(system_errors, system, DeviceError::kInvalidVolume);
-    return;
-  }
-  for (std::int64_t translation = direct_begin; translation < direct_end; ++translation) {
-    const auto& value = batch.direct_translations[translation];
-    if (!isfinite(value.cartesian[0]) || !isfinite(value.cartesian[1]) ||
-        !isfinite(value.cartesian[2])) {
-      record_system_error(system_errors, system, DeviceError::kInvalidTopology);
+  const bool leader = threadIdx.x == 0;
+  std::int64_t atom_end = 0;
+  std::int64_t matrix_end = 0;
+  if (leader) {
+    shared_ok = 1;
+    const std::int64_t atom_begin = batch.topology.atom_offsets[system];
+    atom_end = batch.topology.atom_offsets[system + 1];
+    const std::int64_t atom_count = atom_end - atom_begin;
+    const std::int64_t matrix_begin = batch.matrix_offsets[system];
+    matrix_end = batch.matrix_offsets[system + 1];
+    const std::int64_t direct_begin = batch.direct_translation_offsets[system];
+    const std::int64_t direct_end = batch.direct_translation_offsets[system + 1];
+    const std::int64_t reciprocal_begin = batch.reciprocal_translation_offsets[system];
+    const std::int64_t reciprocal_end = batch.reciprocal_translation_offsets[system + 1];
+    std::int64_t expected_matrix_elements = 0;
+    const bool matrix_count_safe =
+        atom_count >= 0 && (atom_count == 0 || atom_count <= kMaxInt64 / atom_count);
+    if (matrix_count_safe) expected_matrix_elements = atom_count * atom_count;
+    if (atom_begin < 0 || atom_begin > atom_end || atom_end > batch.topology.total_atoms ||
+        matrix_begin < 0 || matrix_begin > matrix_end || matrix_end > batch.matrix_elements ||
+        direct_begin < 0 || direct_begin > direct_end ||
+        direct_end > batch.direct_translation_elements || reciprocal_begin < 0 ||
+        reciprocal_begin > reciprocal_end ||
+        reciprocal_end > batch.reciprocal_translation_elements || !matrix_count_safe ||
+        matrix_end - matrix_begin != expected_matrix_elements ||
+        batch.topology.periodic_axes[system] != XTBLOOM_PERIODIC_AXES_XYZ) {
+      record_system_error(system_errors, system, DeviceError::kInvalidOffsets);
       record_device_error(device_error, DeviceError::kInvalidTopology);
-      return;
+      shared_ok = 0;
     }
-  }
-  for (std::int64_t translation = reciprocal_begin; translation < reciprocal_end; ++translation) {
-    const auto& value = batch.reciprocal_translations[translation];
-    if (!isfinite(value.cartesian[0]) || !isfinite(value.cartesian[1]) ||
-        !isfinite(value.cartesian[2])) {
-      record_system_error(system_errors, system, DeviceError::kInvalidTopology);
-      record_device_error(device_error, DeviceError::kInvalidTopology);
-      return;
-    }
-  }
 
-  for (std::int64_t atom = atom_begin; atom < atom_end; ++atom) {
-    const double* position = batch.positions + 3 * atom;
-    if (!finite_values(position, 3) ||
-        !wrap_periodic_position(batch.topology, system, position,
-                                workspace.wrapped_positions + 3 * atom)) {
-      record_system_error(system_errors, system, DeviceError::kNonfinitePosition);
-      return;
+    const double alpha = shared_ok ? batch.alphas[system] : 0.0;
+    const double volume = shared_ok ? batch.volumes[system] : 0.0;
+    if (shared_ok && (!(alpha > 0.0) || !isfinite(alpha))) {
+      record_system_error(system_errors, system, DeviceError::kInvalidAlpha);
+      shared_ok = 0;
     }
-    if (!isfinite(batch.coordination_numbers[atom])) {
-      record_system_error(system_errors, system, DeviceError::kNonfiniteCoordination);
-      return;
+    if (shared_ok && (!(volume > 0.0) || !isfinite(volume))) {
+      record_system_error(system_errors, system, DeviceError::kInvalidVolume);
+      shared_ok = 0;
     }
-    if (!isfinite(batch.atomic_charges[atom])) {
-      record_system_error(system_errors, system, DeviceError::kNonfiniteCharge);
-      return;
+    for (std::int64_t translation = direct_begin; shared_ok && translation < direct_end;
+         ++translation) {
+      const auto& value = batch.direct_translations[translation];
+      if (!isfinite(value.cartesian[0]) || !isfinite(value.cartesian[1]) ||
+          !isfinite(value.cartesian[2])) {
+        record_system_error(system_errors, system, DeviceError::kInvalidTopology);
+        record_device_error(device_error, DeviceError::kInvalidTopology);
+        shared_ok = 0;
+      }
     }
-    if (!finite_values(batch.atomic_dipoles + 3 * atom, 3)) {
-      record_system_error(system_errors, system, DeviceError::kNonfiniteDipole);
-      return;
+    for (std::int64_t translation = reciprocal_begin; shared_ok && translation < reciprocal_end;
+         ++translation) {
+      const auto& value = batch.reciprocal_translations[translation];
+      if (!isfinite(value.cartesian[0]) || !isfinite(value.cartesian[1]) ||
+          !isfinite(value.cartesian[2])) {
+        record_system_error(system_errors, system, DeviceError::kInvalidTopology);
+        record_device_error(device_error, DeviceError::kInvalidTopology);
+        shared_ok = 0;
+      }
     }
-    if (!finite_values(batch.atomic_quadrupoles + 6 * atom, 6)) {
-      record_system_error(system_errors, system, DeviceError::kNonfiniteQuadrupole);
-      return;
-    }
-    if (!(batch.multipole_radius[atom] > 0.0) ||
-        batch.multipole_radius[atom] > g_gfn2_global.multipole_rmax ||
-        !isfinite(batch.multipole_radius[atom]) || !(batch.multipole_valence_cn[atom] > 0.0) ||
-        !isfinite(batch.multipole_valence_cn[atom]) || !isfinite(batch.dipole_kernel[atom]) ||
-        !isfinite(batch.quadrupole_kernel[atom])) {
-      record_system_error(system_errors, system, DeviceError::kInvalidKernel);
-      return;
-    }
-  }
 
-  double* system_gradient = workspace.gradients + 3 * atom_begin;
-  double* system_strain = workspace.strain + 9 * system;
-  for (std::int64_t index = matrix_begin; index < matrix_end; ++index) {
-    for (int component = 0; component < 3; ++component)
-      workspace.charge_dipole_matrix[3 * index + component] = 0.0;
-    for (int component = 0; component < 9; ++component)
-      workspace.dipole_dipole_matrix[9 * index + component] = 0.0;
-    for (int component = 0; component < 6; ++component)
-      workspace.charge_quadrupole_matrix[6 * index + component] = 0.0;
+    for (std::int64_t atom = atom_begin; shared_ok && atom < atom_end; ++atom) {
+      const double* position = batch.positions + 3 * atom;
+      if (!finite_values(position, 3) ||
+          !wrap_periodic_position(batch.topology, system, position,
+                                  workspace.wrapped_positions + 3 * atom)) {
+        record_system_error(system_errors, system, DeviceError::kNonfinitePosition);
+        shared_ok = 0;
+      } else if (!isfinite(batch.coordination_numbers[atom])) {
+        record_system_error(system_errors, system, DeviceError::kNonfiniteCoordination);
+        shared_ok = 0;
+      } else if (!isfinite(batch.atomic_charges[atom])) {
+        record_system_error(system_errors, system, DeviceError::kNonfiniteCharge);
+        shared_ok = 0;
+      } else if (!finite_values(batch.atomic_dipoles + 3 * atom, 3)) {
+        record_system_error(system_errors, system, DeviceError::kNonfiniteDipole);
+        shared_ok = 0;
+      } else if (!finite_values(batch.atomic_quadrupoles + 6 * atom, 6)) {
+        record_system_error(system_errors, system, DeviceError::kNonfiniteQuadrupole);
+        shared_ok = 0;
+      } else if (!(batch.multipole_radius[atom] > 0.0) ||
+                 batch.multipole_radius[atom] > g_gfn2_global.multipole_rmax ||
+                 !isfinite(batch.multipole_radius[atom]) ||
+                 !(batch.multipole_valence_cn[atom] > 0.0) ||
+                 !isfinite(batch.multipole_valence_cn[atom]) ||
+                 !isfinite(batch.dipole_kernel[atom]) || !isfinite(batch.quadrupole_kernel[atom])) {
+        record_system_error(system_errors, system, DeviceError::kInvalidKernel);
+        shared_ok = 0;
+      }
+    }
+
+    if (shared_ok) {
+      shared_atom_begin = atom_begin;
+      shared_atom_count = atom_count;
+      shared_matrix_begin = matrix_begin;
+      shared_direct_begin = direct_begin;
+      shared_direct_end = direct_end;
+      shared_alpha = alpha;
+      shared_volume = volume;
+      double* system_gradient = workspace.gradients + 3 * atom_begin;
+      double* system_strain = workspace.strain + 9 * system;
+      for (std::int64_t index = matrix_begin; index < matrix_end; ++index) {
+        for (int component = 0; component < 3; ++component)
+          workspace.charge_dipole_matrix[3 * index + component] = 0.0;
+        for (int component = 0; component < 9; ++component)
+          workspace.dipole_dipole_matrix[9 * index + component] = 0.0;
+        for (int component = 0; component < 6; ++component)
+          workspace.charge_quadrupole_matrix[6 * index + component] = 0.0;
+      }
+      for (std::int64_t atom = atom_begin; atom < atom_end; ++atom) {
+        workspace.charge_potentials[atom] = 0.0;
+        for (int component = 0; component < 3; ++component)
+          workspace.dipole_potentials[3 * atom + component] = 0.0;
+        for (int component = 0; component < 6; ++component)
+          workspace.quadrupole_potentials[6 * atom + component] = 0.0;
+        for (int component = 0; component < 3; ++component)
+          system_gradient[3 * (atom - atom_begin) + component] = 0.0;
+        workspace.coordination_adjoint[atom] = 0.0;
+      }
+      workspace.energies[system] = 0.0;
+      for (int component = 0; component < 9; ++component) system_strain[component] = 0.0;
+    }
   }
-  for (std::int64_t atom = atom_begin; atom < atom_end; ++atom) {
-    workspace.charge_potentials[atom] = 0.0;
-    for (int component = 0; component < 3; ++component)
-      workspace.dipole_potentials[3 * atom + component] = 0.0;
-    for (int component = 0; component < 6; ++component)
-      workspace.quadrupole_potentials[6 * atom + component] = 0.0;
-    for (int component = 0; component < 3; ++component)
-      system_gradient[3 * (atom - atom_begin) + component] = 0.0;
-    workspace.coordination_adjoint[atom] = 0.0;
-  }
-  workspace.energies[system] = 0.0;
-  for (int component = 0; component < 9; ++component) system_strain[component] = 0.0;
+  __syncthreads();
+  const int initial_ok = shared_ok;
+  __syncthreads();
+  if (!initial_ok) return;
+
+  const std::int64_t atom_begin = shared_atom_begin;
+  const std::int64_t atom_count = shared_atom_count;
+  const std::int64_t matrix_begin = shared_matrix_begin;
+  const std::int64_t direct_begin = shared_direct_begin;
+  const std::int64_t direct_end = shared_direct_end;
+  const double alpha = shared_alpha;
+  const double volume = shared_volume;
+  double* const system_strain = workspace.strain + 9 * system;
 
   for (std::int64_t center = 0; center < atom_count; ++center) {
     for (std::int64_t image = 0; image < center; ++image) {
-      const double* center_position = workspace.wrapped_positions + 3 * (atom_begin + center);
-      const double* image_position = workspace.wrapped_positions + 3 * (atom_begin + image);
+      const std::int64_t first = atom_begin + center;
+      const std::int64_t second = atom_begin + image;
+      const double* center_position = workspace.wrapped_positions + 3 * first;
+      const double* image_position = workspace.wrapped_positions + 3 * second;
       const double rij[3] = {center_position[0] - image_position[0],
                              center_position[1] - image_position[1],
                              center_position[2] - image_position[2]};
       double minimum = 0.0, shape_sum = 0.0, reference[3]{}, sum_gradient[3]{}, sum_strain[9]{};
-      if (!wsc_summary(batch, system, rij, false, minimum, shape_sum, reference, sum_gradient,
-                       sum_strain, system_errors))
-        return;
-      const std::int64_t first = atom_begin + center;
-      const std::int64_t second = atom_begin + image;
-      const double radius =
-          0.5 * (multipole_radius_value(batch, first, batch.coordination_numbers[first]) +
-                 multipole_radius_value(batch, second, batch.coordination_numbers[second]));
-      if (!(radius > 0.0) || !isfinite(radius)) {
-        record_system_error(system_errors, system, DeviceError::kInvalidRadius);
+      if (!wsc_collect_active_block(batch, system, rij, false, shared_reduce, shared_ref_idx,
+                                    &shared_active_count, shared_active_list, minimum, shape_sum,
+                                    reference, sum_gradient, sum_strain, system_errors)) {
         return;
       }
+      if (leader) {
+        const double radius =
+            0.5 * (multipole_radius_value(batch, first, batch.coordination_numbers[first]) +
+                   multipole_radius_value(batch, second, batch.coordination_numbers[second]));
+        if (!(radius > 0.0) || !isfinite(radius)) {
+          record_system_error(system_errors, system, DeviceError::kInvalidRadius);
+          shared_ok = 0;
+        } else {
+          shared_radius = radius;
+        }
+      }
+      __syncthreads();
+      const int radius_ok = shared_ok;
+      const double radius = radius_ok ? shared_radius : 0.0;
+      __syncthreads();
+      if (!radius_ok) return;
       const double* mi = batch.atomic_dipoles + 3 * first;
       const double* mj = batch.atomic_dipoles + 3 * second;
       const double* ti = batch.atomic_quadrupoles + 6 * first;
       const double* tj = batch.atomic_quadrupoles + 6 * second;
-      for (std::int64_t translation = direct_begin; translation < direct_end; ++translation) {
-        double vector[3]{}, weight = 0.0, weight_gradient[3]{}, weight_strain[9]{};
-        if (!wsc_image(batch, system, rij, false, translation, minimum, shape_sum, reference,
-                       sum_gradient, sum_strain, vector, weight, weight_gradient, weight_strain))
-          continue;
-        if (!(weight > 0.0)) continue;
-        double reverse_vector[3] = {-vector[0], -vector[1], -vector[2]};
-        MultipoleTerms forward{}, reverse{};
-        if (!matrix_terms(batch, system, vector, radius, alpha, volume, forward) ||
-            !matrix_terms(batch, system, reverse_vector, radius, alpha, volume, reverse)) {
-          record_system_error(system_errors, system, DeviceError::kNonfiniteArithmetic);
-          return;
+      const bool use_active_list = shared_active_count <= kMaxCachedActiveWsc;
+      const std::int64_t loop_count = use_active_list
+                                          ? static_cast<std::int64_t>(shared_active_count)
+                                          : (direct_end - direct_begin);
+      for (std::int64_t idx = 0; idx < loop_count; ++idx) {
+        const std::int64_t translation =
+            use_active_list ? shared_active_list[idx] : (direct_begin + idx);
+        if (leader) {
+          double vector[3]{}, weight = 0.0, weight_gradient[3]{}, weight_strain[9]{};
+          if (wsc_image(batch, system, rij, false, translation, minimum, shape_sum, reference,
+                        sum_gradient, sum_strain, vector, weight, weight_gradient, weight_strain) &&
+              weight > 0.0) {
+            shared_active = 1;
+            for (int axis = 0; axis < 3; ++axis) {
+              shared_vector[axis] = vector[axis];
+              shared_weight_gradient[axis] = weight_gradient[axis];
+            }
+            shared_weight = weight;
+            for (int component = 0; component < 9; ++component)
+              shared_weight_strain[component] = weight_strain[component];
+          } else {
+            shared_active = 0;
+          }
         }
-        const std::int64_t forward_pair = matrix_begin + image * atom_count + center;
-        const std::int64_t reverse_pair = matrix_begin + center * atom_count + image;
-        add_matrix(workspace.charge_dipole_matrix, workspace.dipole_dipole_matrix,
-                   workspace.charge_quadrupole_matrix, forward_pair, forward, weight);
-        add_matrix(workspace.charge_dipole_matrix, workspace.dipole_dipole_matrix,
-                   workspace.charge_quadrupole_matrix, reverse_pair, reverse, weight);
+        __syncthreads();
+        const int active = shared_active;
+        double vector[3] = {0.0, 0.0, 0.0};
+        if (active) {
+          vector[0] = shared_vector[0];
+          vector[1] = shared_vector[1];
+          vector[2] = shared_vector[2];
+        }
+        __syncthreads();
+        if (!active) continue;
 
-        const double derivative_vector[3] = {-vector[0], -vector[1], -vector[2]};
+        const double reverse_vector[3] = {-vector[0], -vector[1], -vector[2]};
+        MultipoleTerms forward{}, reverse{};
         MultipoleDerivatives derivative{};
-        if (!derivative_terms(batch, system, derivative_vector, batch.atomic_charges[first],
-                              batch.atomic_charges[second], mi, mj, ti, tj, radius, alpha, volume,
-                              derivative)) {
-          record_system_error(system_errors, system, DeviceError::kNonfiniteArithmetic);
-          return;
+        const bool ok_fwd = matrix_terms_block(batch, system, vector, radius, alpha, volume,
+                                               shared_reduce, forward);
+        const bool ok_rev = matrix_terms_block(batch, system, reverse_vector, radius, alpha, volume,
+                                               shared_reduce, reverse);
+        const bool ok_der =
+            derivative_terms_block(batch, system, reverse_vector, batch.atomic_charges[first],
+                                   batch.atomic_charges[second], mi, mj, ti, tj, radius, alpha,
+                                   volume, shared_reduce, derivative);
+        if (leader) {
+          if (!ok_fwd || !ok_rev || !ok_der) {
+            record_system_error(system_errors, system, DeviceError::kNonfiniteArithmetic);
+            shared_ok = 0;
+          } else {
+            const double weight = shared_weight;
+            const std::int64_t forward_pair = matrix_begin + image * atom_count + center;
+            const std::int64_t reverse_pair = matrix_begin + center * atom_count + image;
+            add_matrix(workspace.charge_dipole_matrix, workspace.dipole_dipole_matrix,
+                       workspace.charge_quadrupole_matrix, forward_pair, forward, weight);
+            add_matrix(workspace.charge_dipole_matrix, workspace.dipole_dipole_matrix,
+                       workspace.charge_quadrupole_matrix, reverse_pair, reverse, weight);
+            /* reverse_vector == derivative_vector, so reverse holds the exact
+             * matrix terms needed for pair_energy without a redundant third sum. */
+            const double image_energy = pair_energy(
+                batch.atomic_charges[first], batch.atomic_charges[second], mi, mj, ti, tj, reverse);
+            if (!isfinite(image_energy)) {
+              record_system_error(system_errors, system, DeviceError::kNonfiniteArithmetic);
+              shared_ok = 0;
+            } else {
+              for (int axis = 0; axis < 3; ++axis) {
+                const double weighted_gradient = weight * derivative.gradient[axis] +
+                                                 image_energy * shared_weight_gradient[axis];
+                workspace.gradients[3 * first + axis] += weighted_gradient;
+                workspace.gradients[3 * second + axis] -= weighted_gradient;
+              }
+              for (int component = 0; component < 9; ++component)
+                system_strain[component] += weight * derivative.strain[component] +
+                                            image_energy * shared_weight_strain[component];
+              workspace.coordination_adjoint[first] += weight * derivative.radius;
+              workspace.coordination_adjoint[second] += weight * derivative.radius;
+            }
+          }
         }
-        MultipoleTerms energy_terms{};
-        if (!matrix_terms(batch, system, derivative_vector, radius, alpha, volume, energy_terms)) {
-          record_system_error(system_errors, system, DeviceError::kNonfiniteArithmetic);
-          return;
-        }
-        const double image_energy =
-            pair_energy(batch.atomic_charges[first], batch.atomic_charges[second], mi, mj, ti, tj,
-                        energy_terms);
-        if (!isfinite(image_energy)) {
-          record_system_error(system_errors, system, DeviceError::kNonfiniteArithmetic);
-          return;
-        }
-        double weighted_gradient[3] = {
-            weight * derivative.gradient[0] + image_energy * weight_gradient[0],
-            weight * derivative.gradient[1] + image_energy * weight_gradient[1],
-            weight * derivative.gradient[2] + image_energy * weight_gradient[2]};
-        for (int axis = 0; axis < 3; ++axis) {
-          workspace.gradients[3 * first + axis] += weighted_gradient[axis];
-          workspace.gradients[3 * second + axis] -= weighted_gradient[axis];
-        }
-        for (int component = 0; component < 9; ++component)
-          system_strain[component] +=
-              weight * derivative.strain[component] + image_energy * weight_strain[component];
-        workspace.coordination_adjoint[first] += weight * derivative.radius;
-        workspace.coordination_adjoint[second] += weight * derivative.radius;
+        __syncthreads();
+        const int pair_ok = shared_ok;
+        __syncthreads();
+        if (!pair_ok) return;
       }
     }
 
     const std::int64_t atom = atom_begin + center;
-    const double radius = multipole_radius_value(batch, atom, batch.coordination_numbers[atom]);
-    if (!(radius > 0.0) || !isfinite(radius)) {
-      record_system_error(system_errors, system, DeviceError::kInvalidRadius);
-      return;
-    }
-    const double* dipole = batch.atomic_dipoles + 3 * atom;
-    const double* quadrupole = batch.atomic_quadrupoles + 6 * atom;
     const double zero[3] = {0.0, 0.0, 0.0};
     double minimum = 0.0, shape_sum = 0.0, reference[3]{}, sum_gradient[3]{}, sum_strain[9]{};
-    if (!wsc_summary(batch, system, zero, true, minimum, shape_sum, reference, sum_gradient,
-                     sum_strain, system_errors))
+    if (leader) {
+      const double radius = multipole_radius_value(batch, atom, batch.coordination_numbers[atom]);
+      if (!(radius > 0.0) || !isfinite(radius)) {
+        record_system_error(system_errors, system, DeviceError::kInvalidRadius);
+        shared_ok = 0;
+      } else {
+        shared_radius = radius;
+      }
+    }
+    __syncthreads();
+    const int self_radius_ok = shared_ok;
+    const double radius = self_radius_ok ? shared_radius : 0.0;
+    __syncthreads();
+    if (!self_radius_ok) return;
+    if (!wsc_collect_active_block(batch, system, zero, true, shared_reduce, shared_ref_idx,
+                                  &shared_active_count, shared_active_list, minimum, shape_sum,
+                                  reference, sum_gradient, sum_strain, system_errors)) {
       return;
-    for (std::int64_t translation = direct_begin; translation < direct_end; ++translation) {
-      double vector[3]{}, weight = 0.0, weight_gradient[3]{}, weight_strain[9]{};
-      if (!wsc_image(batch, system, zero, true, translation, minimum, shape_sum, reference,
-                     sum_gradient, sum_strain, vector, weight, weight_gradient, weight_strain))
-        continue;
-      if (!(weight > 0.0)) continue;
-      MultipoleTerms matrix{};
-      if (!matrix_terms(batch, system, vector, radius, alpha, volume, matrix)) {
-        record_system_error(system_errors, system, DeviceError::kNonfiniteArithmetic);
-        return;
+    }
+
+    const double* dipole = batch.atomic_dipoles + 3 * atom;
+    const double* quadrupole = batch.atomic_quadrupoles + 6 * atom;
+    const bool use_active_list = shared_active_count <= kMaxCachedActiveWsc;
+    const std::int64_t loop_count = use_active_list ? static_cast<std::int64_t>(shared_active_count)
+                                                    : (direct_end - direct_begin);
+    for (std::int64_t idx = 0; idx < loop_count; ++idx) {
+      const std::int64_t translation =
+          use_active_list ? shared_active_list[idx] : (direct_begin + idx);
+      if (leader) {
+        double vector[3]{}, weight = 0.0, weight_gradient[3]{}, weight_strain[9]{};
+        if (wsc_image(batch, system, zero, true, translation, minimum, shape_sum, reference,
+                      sum_gradient, sum_strain, vector, weight, weight_gradient, weight_strain) &&
+            weight > 0.0) {
+          shared_active = 1;
+          for (int axis = 0; axis < 3; ++axis) shared_vector[axis] = vector[axis];
+          shared_weight = weight;
+          for (int component = 0; component < 9; ++component)
+            shared_weight_strain[component] = weight_strain[component];
+        } else {
+          shared_active = 0;
+        }
       }
-      const std::int64_t pair = matrix_begin + center * atom_count + center;
-      add_matrix(workspace.charge_dipole_matrix, workspace.dipole_dipole_matrix,
-                 workspace.charge_quadrupole_matrix, pair, matrix, weight);
+      __syncthreads();
+      const int active = shared_active;
+      double vector[3] = {0.0, 0.0, 0.0};
+      if (active) {
+        vector[0] = shared_vector[0];
+        vector[1] = shared_vector[1];
+        vector[2] = shared_vector[2];
+      }
+      __syncthreads();
+      if (!active) continue;
+
       const double derivative_vector[3] = {-vector[0], -vector[1], -vector[2]};
+      MultipoleTerms matrix{}, energy_terms{};
       MultipoleDerivatives derivative{};
-      if (!derivative_terms(batch, system, derivative_vector, batch.atomic_charges[atom],
-                            batch.atomic_charges[atom], dipole, dipole, quadrupole, quadrupole,
-                            radius, alpha, volume, derivative)) {
-        record_system_error(system_errors, system, DeviceError::kNonfiniteArithmetic);
-        return;
+      const bool ok_mat =
+          matrix_terms_block(batch, system, vector, radius, alpha, volume, shared_reduce, matrix);
+      const bool ok_der = derivative_terms_block(
+          batch, system, derivative_vector, batch.atomic_charges[atom], batch.atomic_charges[atom],
+          dipole, dipole, quadrupole, quadrupole, radius, alpha, volume, shared_reduce, derivative);
+      const bool ok_en = matrix_terms_block(batch, system, derivative_vector, radius, alpha, volume,
+                                            shared_reduce, energy_terms);
+      if (leader) {
+        if (!ok_mat || !ok_der || !ok_en) {
+          record_system_error(system_errors, system, DeviceError::kNonfiniteArithmetic);
+          shared_ok = 0;
+        } else {
+          const double weight = shared_weight;
+          const std::int64_t pair = matrix_begin + center * atom_count + center;
+          add_matrix(workspace.charge_dipole_matrix, workspace.dipole_dipole_matrix,
+                     workspace.charge_quadrupole_matrix, pair, matrix, weight);
+          const double image_energy =
+              pair_energy(batch.atomic_charges[atom], batch.atomic_charges[atom], dipole, dipole,
+                          quadrupole, quadrupole, energy_terms);
+          if (!isfinite(image_energy)) {
+            record_system_error(system_errors, system, DeviceError::kNonfiniteArithmetic);
+            shared_ok = 0;
+          } else {
+            for (int component = 0; component < 9; ++component)
+              system_strain[component] += 0.5 * (weight * derivative.strain[component] +
+                                                 image_energy * shared_weight_strain[component]);
+            workspace.coordination_adjoint[atom] += weight * derivative.radius;
+          }
+        }
       }
-      MultipoleTerms energy_terms{};
-      if (!matrix_terms(batch, system, derivative_vector, radius, alpha, volume, energy_terms)) {
-        record_system_error(system_errors, system, DeviceError::kNonfiniteArithmetic);
-        return;
-      }
-      const double image_energy =
-          pair_energy(batch.atomic_charges[atom], batch.atomic_charges[atom], dipole, dipole,
-                      quadrupole, quadrupole, energy_terms);
-      if (!isfinite(image_energy)) {
-        record_system_error(system_errors, system, DeviceError::kNonfiniteArithmetic);
-        return;
-      }
-      for (int component = 0; component < 9; ++component)
-        system_strain[component] +=
-            0.5 * (weight * derivative.strain[component] + image_energy * weight_strain[component]);
-      workspace.coordination_adjoint[atom] += weight * derivative.radius;
+      __syncthreads();
+      const int self_ok = shared_ok;
+      __syncthreads();
+      if (!self_ok) return;
     }
   }
+
+  if (!leader) return;
 
   const double self_dd = -4.0 * alpha * alpha * alpha / (3.0 * kSqrtPi);
   const double self_sq = 4.0 * alpha * alpha * alpha / (9.0 * kSqrtPi);
@@ -1207,8 +1461,8 @@ cudaError_t evaluate_gfn2_native_periodic_multipole_cuda(
     return cudaErrorInvalidValue;
   }
 
-  native_periodic_multipole_kernel<<<static_cast<unsigned int>(topology.batch_size), 1, 0,
-                                     stream>>>(
+  native_periodic_multipole_kernel<<<static_cast<unsigned int>(topology.batch_size),
+                                     kThreadsPerBlock, 0, stream>>>(
       batch, workspace, charge_dipole_matrix, dipole_dipole_matrix, charge_quadrupole_matrix,
       charge_potentials, dipole_potentials, quadrupole_potentials, energies, gradients, strain,
       coordination_adjoint, system_errors, device_error);

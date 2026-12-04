@@ -665,6 +665,84 @@ static int run_installed_inference(xtbloom_context_t* context, const char* mode_
   return 0;
 }
 
+/* Verify installed native 3D periodic GFN2 energy, forces, and symmetric
+ * strain derivatives through the public C ABI without requiring CUDA headers
+ * in the consumer. */
+static int run_installed_native_periodic_inference(xtbloom_context_t* context,
+                                                   const char* mode_name) {
+  const int64_t atom_offsets[] = {0, 3};
+  const int32_t atomic_numbers[] = {8, 1, 1};
+  const double positions[] = {
+      2.1, 2.4, 2.7, 3.53233673, 2.4, 3.81003652, 0.66766327, 2.4, 3.81003652,
+  };
+  const double molecular_charges[] = {0.0};
+  const int32_t unpaired_electrons[] = {0};
+  const double cell[] = {11.7, 0.0, 0.0, 0.0, 12.9, 0.0, 0.0, 0.0, 14.3};
+  const int32_t periodic_axes[] = {XTBLOOM_PERIODIC_AXES_XYZ};
+
+  xtbloom_batch_t batch;
+  xtbloom_compute_options_t options;
+  xtbloom_batch_result_t result;
+  if (xtbloom_batch_init(&batch, sizeof(batch)) != XTBLOOM_STATUS_SUCCESS ||
+      xtbloom_compute_options_init(&options, sizeof(options)) != XTBLOOM_STATUS_SUCCESS ||
+      xtbloom_batch_result_init(&result, sizeof(result)) != XTBLOOM_STATUS_SUCCESS) {
+    fprintf(stderr, "installed %s init failed: %s\n", mode_name, xtbloom_get_last_error());
+    return 40;
+  }
+  batch.batch_size = 1;
+  batch.total_atoms = 3;
+  batch.atom_offsets = input_buffer(atom_offsets, sizeof(atom_offsets));
+  batch.atomic_numbers = input_buffer(atomic_numbers, sizeof(atomic_numbers));
+  batch.positions = input_buffer(positions, sizeof(positions));
+  batch.molecular_charges = input_buffer(molecular_charges, sizeof(molecular_charges));
+  batch.unpaired_electrons = input_buffer(unpaired_electrons, sizeof(unpaired_electrons));
+  batch.cell_matrices = input_buffer(cell, sizeof(cell));
+  batch.periodic_axes = input_buffer(periodic_axes, sizeof(periodic_axes));
+
+  options.model = XTBLOOM_MODEL_GFN2_XTB;
+  options.flags = XTBLOOM_COMPUTE_ENERGY | XTBLOOM_COMPUTE_FORCES | XTBLOOM_COMPUTE_ATOMIC_CHARGES |
+                  XTBLOOM_COMPUTE_STRAIN_DERIVATIVES;
+
+  double energy = NAN;
+  double forces[9];
+  double charges[3];
+  double strain[9];
+  int32_t iterations = -1;
+  uint8_t converged = 0;
+  xtbloom_status_t system_status = XTBLOOM_STATUS_INTERNAL_ERROR;
+  for (int i = 0; i < 9; ++i) {
+    forces[i] = NAN;
+    strain[i] = NAN;
+  }
+  for (int i = 0; i < 3; ++i) charges[i] = NAN;
+  result.energies = output_buffer(&energy, sizeof(energy));
+  result.forces = output_buffer(forces, sizeof(forces));
+  result.atomic_charges = output_buffer(charges, sizeof(charges));
+  result.strain_derivatives = output_buffer(strain, sizeof(strain));
+  result.scc_iterations = output_buffer(&iterations, sizeof(iterations));
+  result.scc_converged = output_buffer(&converged, sizeof(converged));
+  result.per_system_status = output_buffer(&system_status, sizeof(system_status));
+
+  if (xtbloom_compute(context, &batch, &options, &result) != XTBLOOM_STATUS_SUCCESS ||
+      system_status != XTBLOOM_STATUS_SUCCESS || converged != 1 || iterations <= 0 ||
+      !isfinite(energy) || (result.flags & XTBLOOM_RESULT_STRAIN_DERIVATIVES) == 0u) {
+    fprintf(stderr, "installed %s compute failed: %s\n", mode_name, xtbloom_get_last_error());
+    return 41;
+  }
+  for (int i = 0; i < 9; ++i) {
+    if (!isfinite(forces[i]) || !isfinite(strain[i])) {
+      fprintf(stderr, "installed %s produced non-finite force or strain\n", mode_name);
+      return 42;
+    }
+  }
+  if (fabs(strain[1] - strain[3]) > 1.0e-12 || fabs(strain[2] - strain[6]) > 1.0e-12 ||
+      fabs(strain[5] - strain[7]) > 1.0e-12) {
+    fprintf(stderr, "installed %s strain tensor is not symmetric\n", mode_name);
+    return 43;
+  }
+  return 0;
+}
+
 static int parse_mode(int argc, char** argv, consumer_mode_t* mode) {
   if (argc == 1 || (argc == 2 && strcmp(argv[1], "smoke") == 0)) {
     *mode = CONSUMER_MODE_SMOKE;
@@ -753,6 +831,10 @@ int main(int argc, char** argv) {
     if (inference_status == 0) {
       inference_status = run_installed_inference(
           context, mode == CONSUMER_MODE_CUDA ? "CUDA GFN1" : "CPU GFN1", XTBLOOM_MODEL_GFN1_XTB);
+    }
+    if (inference_status == 0) {
+      inference_status = run_installed_native_periodic_inference(
+          context, mode == CONSUMER_MODE_CUDA ? "CUDA GFN2 periodic" : "CPU GFN2 periodic");
     }
   }
   xtbloom_context_destroy(context);

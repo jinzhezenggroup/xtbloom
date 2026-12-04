@@ -367,7 +367,9 @@ __global__ void preflight_and_seed_kernel(Gfn2IntegralDeviceBatch batch, Gfn2H0D
     }
   }
   __syncthreads();
-  if (valid == 0) {
+  const int ranges_valid = valid;
+  __syncthreads();
+  if (ranges_valid == 0) {
     return;
   }
 
@@ -418,6 +420,17 @@ __global__ void preflight_and_seed_kernel(Gfn2IntegralDeviceBatch batch, Gfn2H0D
       atomicExch(&valid, 0);
     } else {
       workspace.coordination_adjoint_scratch[atom] = cn_seed;
+    }
+  }
+  if (tile == 0 && output.strain_derivatives != nullptr && threadIdx.x < 9) {
+    const std::int64_t component = system * 9 + threadIdx.x;
+    const double strain_seed = output.strain_derivatives[component];
+    if (!isfinite(strain_seed)) {
+      record_system_error(system_errors, system, device_error,
+                          Gfn2H0ForceDeviceError::kNonfiniteOutputSeed);
+      atomicExch(&valid, 0);
+    } else {
+      workspace.strain_scratch[component] = strain_seed;
     }
   }
 
@@ -760,7 +773,7 @@ __global__ void contract_native_periodic_h0_pulay_kernel(
                           Gfn2H0ForceDeviceError::kNonfiniteArithmetic);
       return;
     }
-    if (!onsite && bra_atom != ket_atom) {
+    if (!onsite && (bra_atom != ket_atom || workspace.strain_scratch != nullptr)) {
       const double radial =
           block_weight * 0.5 *
           (h0_plan.shell_levels[bra_shell] -
@@ -769,12 +782,28 @@ __global__ void contract_native_periodic_h0_pulay_kernel(
            h0_plan.shell_coordination_scale[ket_shell] * input.coordination_numbers[ket_atom]) *
           spatial_scale_derivative;
       const double scale = radial / distance;
-      for (int axis = 0; axis < 3; ++axis) {
-        const double contribution = scale * vector[axis];
-        if (!add_finite_atomic(workspace.gradient_scratch + ket_atom * 3 + axis, contribution) ||
-            !add_finite_atomic(workspace.gradient_scratch + bra_atom * 3 + axis, -contribution)) {
-          record_system_error(system_errors, system, device_error,
-                              Gfn2H0ForceDeviceError::kNonfiniteArithmetic);
+      if (bra_atom != ket_atom) {
+        for (int axis = 0; axis < 3; ++axis) {
+          const double contribution = scale * vector[axis];
+          if (!add_finite_atomic(workspace.gradient_scratch + ket_atom * 3 + axis, contribution) ||
+              !add_finite_atomic(workspace.gradient_scratch + bra_atom * 3 + axis, -contribution)) {
+            record_system_error(system_errors, system, device_error,
+                                Gfn2H0ForceDeviceError::kNonfiniteArithmetic);
+          }
+        }
+      }
+      /* Self-image pairs (bra_atom == ket_atom, T != 0) cancel in Cartesian
+       * gradients but retain a nonzero affine cell derivative pair_grad * vec. */
+      if (workspace.strain_scratch != nullptr) {
+        for (int row = 0; row < 3; ++row) {
+          const double contribution = scale * vector[row];
+          for (int column = 0; column < 3; ++column) {
+            if (!add_finite_atomic(workspace.strain_scratch + system * 9 + row * 3 + column,
+                                   contribution * vector[column])) {
+              record_system_error(system_errors, system, device_error,
+                                  Gfn2H0ForceDeviceError::kNonfiniteArithmetic);
+            }
+          }
         }
       }
     }
@@ -861,6 +890,10 @@ __global__ void publish_kernel(Gfn2IntegralDeviceBatch batch, Gfn2ForceDeviceAct
     output.gradients[coordinate + 1] = workspace.gradient_scratch[coordinate + 1];
     output.gradients[coordinate + 2] = workspace.gradient_scratch[coordinate + 2];
   }
+  if (tile == 0 && output.strain_derivatives != nullptr && threadIdx.x < 9) {
+    const std::int64_t component = system * 9 + threadIdx.x;
+    output.strain_derivatives[component] = workspace.strain_scratch[component];
+  }
 }
 
 bool is_aligned(const void* pointer, std::size_t alignment) noexcept {
@@ -933,10 +966,22 @@ cudaError_t validate_descriptors(
       periodic.translation_offset_elements == 0 && periodic.translation_elements == 0 &&
       periodic.max_translations_per_system == 0 && periodic.realspace_cutoff == 0.0 &&
       periodic.translation_offsets == nullptr && periodic.translations == nullptr;
+  const bool strain_enabled = output.strain_derivatives != nullptr || output.strain_elements != 0 ||
+                              workspace.strain_scratch != nullptr || workspace.strain_elements != 0;
+  const std::int64_t strain_elements =
+      (strain_enabled && batch.batch_size > 0 && batch.batch_size <= kMaximumInt64 / 9)
+          ? batch.batch_size * 9
+          : 0;
   if (batch.batch_size <= 0 || batch.batch_size > std::numeric_limits<int>::max() ||
       batch.total_atoms < 0 || batch.total_shells < 0 || batch.total_orbitals < 0 ||
       batch.total_matrix_elements < 0 || batch.total_shell_pair_elements < 0 ||
-      batch.total_atoms > kMaximumInt64 / 3 || batch.linear_tiles_per_system <= 0 ||
+      batch.total_atoms > kMaximumInt64 / 3 ||
+      (strain_enabled &&
+       (!native_enabled || batch.batch_size > kMaximumInt64 / 9 ||
+        output.strain_elements < strain_elements || workspace.strain_elements < strain_elements ||
+        !is_aligned(output.strain_derivatives, alignof(double)) ||
+        !is_aligned(workspace.strain_scratch, alignof(double)))) ||
+      batch.linear_tiles_per_system <= 0 ||
       batch.linear_tiles_per_system > kGfn2IntegralLinearBlockBudget || batch.plan_token == 0u ||
       batch.atom_offset_count != batch.batch_size + 1 ||
       batch.batch_shell_offset_count != batch.batch_size + 1 ||
@@ -1009,7 +1054,7 @@ cudaError_t validate_descriptors(
   }
 
   std::array<MemoryRange, 22> reads;
-  std::array<MemoryRange, 9> writes;
+  std::array<MemoryRange, 11> writes;
   if (!make_range(batch.atom_offsets, batch.atom_offset_count, sizeof(*batch.atom_offsets),
                   &reads[0]) ||
       !make_range(batch.batch_shell_offsets, batch.batch_shell_offset_count,
@@ -1066,6 +1111,10 @@ cudaError_t validate_descriptors(
       !make_range(workspace.sequence_active, 1, sizeof(*workspace.sequence_active), &writes[6]) ||
       !make_range(system_errors, batch.batch_size, sizeof(*system_errors), &writes[7]) ||
       !make_range(device_error, 1, sizeof(*device_error), &writes[8]) ||
+      !make_range(output.strain_derivatives, strain_enabled ? strain_elements : 0,
+                  sizeof(*output.strain_derivatives), &writes[9]) ||
+      !make_range(workspace.strain_scratch, strain_enabled ? strain_elements : 0,
+                  sizeof(*workspace.strain_scratch), &writes[10]) ||
       !writes_are_disjoint(reads, writes)) {
     return cudaErrorInvalidValue;
   }
