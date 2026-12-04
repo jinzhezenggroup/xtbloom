@@ -211,18 +211,27 @@ expose both models. The single-threaded CPU/WebAssembly browser demo exposes
 both GFN1 and GFN2 and defaults to GFN2. ROCm remains reserved.
 
 xTBloom's ABI-v4 batch descriptor accepts validated native 3D cell and
-periodic-axis input. CPU GFN2 and CUDA GFN2 (through a validated CPU host
-bridge) execute the released periodic path; CUDA-native Ewald/multipole
-kernels remain outstanding, and GFN1 periodic requests return
-`NOT_IMPLEMENTED` before output publication. The separate periodic
-charge-response API consumes fields computed by another electrostatics
-program; it does not make the QM calculation periodic by itself. Native
-drivers for geometry optimization and molecular dynamics, solvation,
-and native/analytic Hessians are not implemented. Python
-`Calculator.hessian()` and `BatchCalculator.hessian()` provide dense numerical
-QM-coordinate Hessians from batched analytic-force differences. ASE-driven
-molecular dynamics, the Hessian and Python [vibrational
+periodic-axis input. CPU GFN2 and CUDA GFN2 execute the released `XYZ`
+periodic path: synchronous CUDA GFN2 energy, force, and charge calls run
+native periodic kernels on the GPU, while strain-derivative requests and
+asynchronous `enqueue` periodic calls route through a validated CPU periodic
+bridge. GFN1 periodic requests return `NOT_IMPLEMENTED` before output
+publication. The separate periodic charge-response API consumes fields
+computed by another electrostatics program; it does not make the QM
+calculation periodic by itself. Native drivers for geometry optimization and
+molecular dynamics, continuum solvation, and native/analytic Hessians are not
+implemented. Python `Calculator.hessian()` and `BatchCalculator.hessian()`
+provide dense numerical QM-coordinate Hessians from batched analytic-force
+differences. ASE-driven molecular dynamics, the Hessian and Python [vibrational
 analysis](vibrations.md), and the browser/dpdata optimizers are higher-level
 adapters built on repeated xTBloom calculations.
 The direct Python `optimize()`/`optimize_batch()` helpers are also higher-level
 adapters built on repeated xTBloom calculations.
+
+Gas-phase GFN2-xTB shares the upstream model's semiempirical self-interaction
+and fractional charge-delocalization limitation on widely separated unscreened
+ion pairs (such as distant `Me4N+ / Cl-`, upstream `xtb` issue `#678`) at
+room-temperature Fermi smearing (`300 K`): when no localized `300 K` stationary
+SCC state converges within the iteration limit, xTBloom reports
+`XTBLOOM_STATUS_SCC_NOT_CONVERGED` per system rather than silently raising the
+electronic temperature or altering the Hamiltonian.

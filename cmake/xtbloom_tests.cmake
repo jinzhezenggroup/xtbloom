@@ -348,6 +348,22 @@ endfunction()
 
   xtbloom_add_cxx_test(xtbloom_result_owner_test TEST_NAME xtbloom.result_owner SOURCES tests/result_owner_test.cpp LIBRARIES xtbloom::xtbloom)
 
+  xtbloom_add_cxx_test(xtbloom_abi_descriptor_fuzz_test
+    TEST_NAME xtbloom.abi_descriptor_fuzz
+    SOURCES tests/abi_descriptor_fuzz_test.cpp
+    LIBRARIES xtbloom::xtbloom
+  )
+
+  # Standalone fault-injection binary exercising public C API and runtime
+  # allocation-failure branches without adding hooks to production libxtbloom.
+  xtbloom_add_cxx_test(xtbloom_allocation_fault_injection_test LINALG_RUNTIME
+    TEST_NAME xtbloom.allocation_fault_injection
+    SOURCES tests/allocation_fault_injection_test.cpp src/api.cpp src/runtime/backend.cpp src/runtime/gfn2_cpu_execution.cpp src/runtime/model_plan.cpp src/runtime/model_registry.cpp src/runtime/request.cpp src/runtime/result_owner.cpp src/runtime/validation.cpp ${XTBLOOM_COMMON_DISPATCH_OBJECTS} ${XTBLOOM_GFN2_DISPATCH_OBJECTS} $<TARGET_OBJECTS:xtbloom_model_common_cpu_objects> $<TARGET_OBJECTS:xtbloom_gfn1_cpu_objects> $<TARGET_OBJECTS:xtbloom_gfn2_cpu_objects>
+    LIBRARIES Threads::Threads ${CMAKE_DL_LIBS}
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${XTBLOOM_GENERATED_INCLUDE_DIR}
+    DEFINITIONS XTBLOOM_BUILDING_LIBRARY XTBLOOM_ALLOCATION_FAULT_INJECTION_TESTING=1
+  )
+
   xtbloom_add_cxx_test(xtbloom_runtime_test
     SOURCES tests/runtime_test.cpp
     LIBRARIES xtbloom::xtbloom

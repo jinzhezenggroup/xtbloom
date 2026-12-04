@@ -84,11 +84,10 @@ periodic `XYZ` inputs. CPU and CUDA GFN2 execute the periodic path. CUDA uses
 native periodic kernels for synchronous requests without strain derivatives
 and a validated CPU host bridge for asynchronous requests or strain
 derivatives. GFN1 periodic requests still return `NOT_IMPLEMENTED`
-transactionally. GFN1 field/dipole properties, ROCm, native
-drivers for geometry optimization and molecular dynamics, solvation,
-native/analytic Hessians, and periodic GFN1 execution are not implemented.
-C-ABI geometry-optimization and molecular-dynamics drivers, solvation, and
-native/analytic Hessians are not implemented.
+transactionally. Reserved unimplemented backend or memory tags (such as ROCm)
+return `NOT_SUPPORTED` without fallback, while GFN1 field/dipole properties,
+C-ABI geometry-optimization and molecular-dynamics drivers, continuum
+solvation, and native/analytic Hessians are not implemented.
 The direct Python optimizer, ASE-driven molecular dynamics, Python numerical
 Hessian/vibrational analysis, and browser/dpdata optimizers are higher-level
 adapters built on repeated native calculations.

@@ -533,6 +533,125 @@ static int check_cpu_request_shell(xtbloom_context_t* context) {
   return 1;
 }
 
+static int check_capability_reporting_boundary(xtbloom_context_t* cpu_context) {
+  xtbloom_context_options_t options;
+  if (xtbloom_context_options_init(&options, sizeof(options)) != XTBLOOM_STATUS_SUCCESS) {
+    return 0;
+  }
+
+  /* Reserved ROCm backend must return NOT_SUPPORTED without fallback, even
+   * when device_id or a stream pointer is also supplied. */
+  options.backend = XTBLOOM_BACKEND_ROCM;
+  xtbloom_context_t* rocm_context = (xtbloom_context_t*)0x1;
+  if (xtbloom_context_create(&options, &rocm_context) != XTBLOOM_STATUS_NOT_SUPPORTED ||
+      rocm_context != NULL) {
+    return 0;
+  }
+  int stream_token = 0;
+  options.device_id = 0;
+  options.stream = &stream_token;
+  rocm_context = (xtbloom_context_t*)0x1;
+  if (xtbloom_context_create(&options, &rocm_context) != XTBLOOM_STATUS_NOT_SUPPORTED ||
+      rocm_context != NULL) {
+    return 0;
+  }
+
+  /* Unknown backend tags must return INVALID_ARGUMENT. */
+  options.device_id = -1;
+  options.stream = NULL;
+  options.backend = (xtbloom_backend_t)-1;
+  if (xtbloom_context_create(&options, &rocm_context) != XTBLOOM_STATUS_INVALID_ARGUMENT ||
+      rocm_context != NULL) {
+    return 0;
+  }
+  options.backend = (xtbloom_backend_t)99;
+  if (xtbloom_context_create(&options, &rocm_context) != XTBLOOM_STATUS_INVALID_ARGUMENT ||
+      rocm_context != NULL) {
+    return 0;
+  }
+
+  /* Reserved ROCm memory-space tags must return NOT_SUPPORTED across result
+   * arenas and compute buffers without touching sentinel outputs, whereas
+   * unknown memory-space tags return INVALID_ARGUMENT. */
+  xtbloom_result_owner_options_t owner_options;
+  if (xtbloom_result_owner_options_init(&owner_options, sizeof(owner_options)) !=
+      XTBLOOM_STATUS_SUCCESS) {
+    return 0;
+  }
+  owner_options.memory_space = XTBLOOM_MEMORY_ROCM_DEVICE;
+  owner_options.device_id = 0;
+  owner_options.size_bytes = 64u;
+  xtbloom_result_owner_t* owner = (xtbloom_result_owner_t*)0x1;
+  if (xtbloom_result_owner_create(&owner_options, &owner) != XTBLOOM_STATUS_NOT_SUPPORTED ||
+      owner != NULL) {
+    return 0;
+  }
+  owner_options.memory_space = (xtbloom_memory_space_t)99;
+  owner = (xtbloom_result_owner_t*)0x1;
+  if (xtbloom_result_owner_create(&owner_options, &owner) != XTBLOOM_STATUS_INVALID_ARGUMENT ||
+      owner != NULL) {
+    return 0;
+  }
+
+  const int64_t atom_offsets[2] = {0, 1};
+  const int32_t atomic_numbers[1] = {1};
+  const double positions[3] = {0.0, 0.0, 0.0};
+  const double charges[1] = {0.0};
+  const int32_t uhf[1] = {1};
+  double energy = 77.25;
+  int32_t iterations = 42;
+  uint8_t converged = 1u;
+  xtbloom_status_t per_system = XTBLOOM_STATUS_INTERNAL_ERROR;
+
+  xtbloom_batch_t batch;
+  xtbloom_compute_options_t compute_options;
+  xtbloom_batch_result_t result;
+  if (xtbloom_batch_init(&batch, sizeof(batch)) != XTBLOOM_STATUS_SUCCESS ||
+      xtbloom_compute_options_init(&compute_options, sizeof(compute_options)) !=
+          XTBLOOM_STATUS_SUCCESS ||
+      xtbloom_batch_result_init(&result, sizeof(result)) != XTBLOOM_STATUS_SUCCESS) {
+    return 0;
+  }
+  batch.batch_size = 1;
+  batch.total_atoms = 1;
+  batch.atom_offsets.data = atom_offsets;
+  batch.atom_offsets.size_bytes = sizeof(atom_offsets);
+  batch.atomic_numbers.data = atomic_numbers;
+  batch.atomic_numbers.size_bytes = sizeof(atomic_numbers);
+  batch.positions.data = positions;
+  batch.positions.size_bytes = sizeof(positions);
+  batch.positions.memory_space = XTBLOOM_MEMORY_ROCM_DEVICE;
+  batch.molecular_charges.data = charges;
+  batch.molecular_charges.size_bytes = sizeof(charges);
+  batch.unpaired_electrons.data = uhf;
+  batch.unpaired_electrons.size_bytes = sizeof(uhf);
+
+  compute_options.flags = XTBLOOM_COMPUTE_ENERGY;
+  result.flags = 0x13572468u;
+  result.energies.data = &energy;
+  result.energies.size_bytes = sizeof(energy);
+  result.scc_iterations.data = &iterations;
+  result.scc_iterations.size_bytes = sizeof(iterations);
+  result.scc_converged.data = &converged;
+  result.scc_converged.size_bytes = sizeof(converged);
+  result.per_system_status.data = &per_system;
+  result.per_system_status.size_bytes = sizeof(per_system);
+
+  if (xtbloom_compute(cpu_context, &batch, &compute_options, &result) !=
+          XTBLOOM_STATUS_NOT_SUPPORTED ||
+      energy != 77.25 || iterations != 42 || converged != 1u ||
+      per_system != XTBLOOM_STATUS_INTERNAL_ERROR || result.flags != 0x13572468u) {
+    return 0;
+  }
+  batch.positions.memory_space = (xtbloom_memory_space_t)99;
+  if (xtbloom_compute(cpu_context, &batch, &compute_options, &result) !=
+          XTBLOOM_STATUS_INVALID_ARGUMENT ||
+      energy != 77.25 || result.flags != 0x13572468u) {
+    return 0;
+  }
+  return 1;
+}
+
 int main(void) {
   if (XTBLOOM_MODEL_GFN1_XTB != 1 || XTBLOOM_MODEL_GFN2_XTB != 2) {
     fprintf(stderr, "public model tag values must remain stable\n");
@@ -637,6 +756,12 @@ int main(void) {
     fprintf(stderr, "native periodic invalid request modified caller output: %s\n",
             xtbloom_get_last_error());
     return 10;
+  }
+  if (!check_capability_reporting_boundary(context)) {
+    fprintf(stderr, "backend/memory capability reporting boundary is incorrect: %s\n",
+            xtbloom_get_last_error());
+    xtbloom_context_destroy(context);
+    return 11;
   }
 
   xtbloom_context_destroy(context);

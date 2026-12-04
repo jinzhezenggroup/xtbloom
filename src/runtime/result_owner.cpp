@@ -5,12 +5,47 @@
 #include <new>
 #include <string>
 
+#include "runtime/fault_injection.hpp"
+
 namespace xtbloom::detail {
 namespace {
 
 constexpr std::size_t kHostArenaAlignment = 64u;
 
+#if defined(XTBLOOM_ALLOCATION_FAULT_INJECTION_TESTING)
+struct FaultInjectionState {
+  bool armed = false;
+  std::size_t remaining_before_failure = 0u;
+};
+
+thread_local FaultInjectionState g_fault_injection{};
+#endif
+
 }  // namespace
+
+#if defined(XTBLOOM_ALLOCATION_FAULT_INJECTION_TESTING)
+void arm_allocation_failure_after_for_testing(std::size_t skip_count) noexcept {
+  g_fault_injection.armed = true;
+  g_fault_injection.remaining_before_failure = skip_count;
+}
+
+void disarm_allocation_failure_for_testing() noexcept {
+  g_fault_injection.armed = false;
+  g_fault_injection.remaining_before_failure = 0u;
+}
+
+bool should_fail_allocation_for_testing() noexcept {
+  if (!g_fault_injection.armed) {
+    return false;
+  }
+  if (g_fault_injection.remaining_before_failure == 0u) {
+    g_fault_injection.armed = false;
+    return true;
+  }
+  --g_fault_injection.remaining_before_failure;
+  return false;
+}
+#endif
 
 xtbloom_status_t allocate_host_result_arena(std::size_t size_bytes, void** data,
                                             std::string& error) noexcept {
@@ -23,7 +58,10 @@ xtbloom_status_t allocate_host_result_arena(std::size_t size_bytes, void** data,
     error = "host arena byte size must be nonzero";
     return XTBLOOM_STATUS_INVALID_ARGUMENT;
   }
-  void* pointer = ::operator new(size_bytes, std::align_val_t(kHostArenaAlignment), std::nothrow);
+  void* pointer =
+      should_fail_allocation_for_testing()
+          ? nullptr
+          : ::operator new(size_bytes, std::align_val_t(kHostArenaAlignment), std::nothrow);
   if (pointer == nullptr) {
     error = "failed to allocate a " + std::to_string(size_bytes) + "-byte host result arena";
     return XTBLOOM_STATUS_ALLOCATION_FAILED;

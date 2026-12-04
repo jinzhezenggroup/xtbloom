@@ -61,6 +61,17 @@ typedef struct xtbloom_result_owner xtbloom_result_owner_t;
  * and C++, including C99 builds compiled with options such as -fshort-enums.
  * The named enums below only provide debugger-friendly symbolic constants;
  * callers may pass any int32_t bit pattern and the library validates it.
+ *
+ * Capability-reporting boundary:
+ * - Unknown tag values or malformed descriptors return
+ *   XTBLOOM_STATUS_INVALID_ARGUMENT.
+ * - Reserved unimplemented backends or memory spaces (such as
+ *   XTBLOOM_BACKEND_ROCM and XTBLOOM_MEMORY_ROCM_DEVICE) return
+ *   XTBLOOM_STATUS_NOT_SUPPORTED without falling back to another backend.
+ * - Model/feature combinations outside a backend's released surface (such as
+ *   GFN1 native-cell periodicity) return XTBLOOM_STATUS_NOT_IMPLEMENTED.
+ * - Implemented backends whose host runtime or hardware is absent at run time
+ *   return XTBLOOM_STATUS_BACKEND_UNAVAILABLE.
  */
 typedef int32_t xtbloom_status_t;
 enum xtbloom_status_value {
