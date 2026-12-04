@@ -144,11 +144,13 @@ A C ABI change normally requires coordinated review of at least:
 - `src/api.cpp`
 - `src/runtime/validation.*`
 - `src/runtime/cuda_descriptor_validation.*`
+- `python/xtbloom/_abi_types.py` (shared ctypes ABI constants and structure layouts)
 - `python/xtbloom/library.py`
 - `python/xtbloom/interface.py`
 - `tests/c_api_test.c`
 - `tests/batch_validation_test.cpp`
 - `tests/abi/check_symbols.py`
+- `tests/abi/check_abi_mirrors.py` (the `xtbloom.abi_mirrors` CTest check)
 - `tests/install_consumer/`
 
 ### Failure and publication semantics

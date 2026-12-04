@@ -181,6 +181,202 @@ else:
     assert completed.returncode == 0, completed.stderr
 
 
+def test_torch_cpu_reuses_cached_plan_and_omits_atomic_charges(
+    tmp_path: Path,
+) -> None:
+    """CPU forward reuses one context+plan per topology and skips charge buffers."""
+    reason = _skip_reason()
+    if reason:
+        pytest.skip(reason)
+    if not sys.platform.startswith("linux"):
+        pytest.skip("the spy shared-library fixture currently targets ELF")
+    import shutil as _shutil
+
+    from xtbloom import torch as torch_module
+
+    compiler = _shutil.which(os.environ.get("CC", "cc"))
+    if compiler is None:
+        pytest.skip("C compiler unavailable for spy shared library")
+    extension = torch_module._torch_extension_path()
+    assert extension is not None, "compiled Torch extension is missing"
+    spy_c = tmp_path / "spy_xtbloom.c"
+    spy_so = tmp_path / "libxtbloom_spy.so"
+    repo_include = Path(__file__).resolve().parents[2] / "include"
+    stub_inc = tmp_path / "inc" / "xtbloom"
+    stub_inc.mkdir(parents=True, exist_ok=True)
+    (stub_inc / "version.h").write_text(
+        '#define XTBLOOM_VERSION_STRING "0.2.3"\n', encoding="utf-8"
+    )
+    spy_c.write_text(
+        r"""
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include "xtbloom/xtbloom.h"
+
+static int g_context_creates = 0;
+static int g_plan_creates = 0;
+static int g_plan_computes = 0;
+static int g_raw_computes = 0;
+static uint32_t g_last_flags = 0xFFFFFFFFu;
+static int g_charges_bound = -1;
+
+int spy_context_creates(void) { return g_context_creates; }
+int spy_plan_creates(void) { return g_plan_creates; }
+int spy_plan_computes(void) { return g_plan_computes; }
+int spy_raw_computes(void) { return g_raw_computes; }
+uint32_t spy_last_flags(void) { return g_last_flags; }
+int spy_charges_bound(void) { return g_charges_bound; }
+
+static xtbloom_status_t init_zero(void *p, size_t n) {
+  memset(p, 0, n);
+  ((uint32_t *)p)[0] = (uint32_t)n;
+  ((uint32_t *)p)[1] = 1u;
+  return XTBLOOM_STATUS_SUCCESS;
+}
+
+const char *xtbloom_get_last_error(void) { return ""; }
+const char *xtbloom_version_string(void) { return "0.2.3"; }
+const char *xtbloom_status_string(xtbloom_status_t s) { (void)s; return "success"; }
+
+xtbloom_status_t xtbloom_context_options_init(xtbloom_context_options_t *o, size_t n) {
+  return init_zero(o, n);
+}
+xtbloom_status_t xtbloom_batch_init(xtbloom_batch_t *b, size_t n) {
+  return init_zero(b, n);
+}
+xtbloom_status_t xtbloom_compute_options_init(xtbloom_compute_options_t *o, size_t n) {
+  init_zero(o, n);
+  o->scc_mixer = XTBLOOM_SCC_MIXER_MODIFIED_BROYDEN;
+  o->scc_mixer_history = 8;
+  o->scc_mixer_damping = 0.4;
+  o->determinism = XTBLOOM_DETERMINISM_DEFAULT;
+  return XTBLOOM_STATUS_SUCCESS;
+}
+xtbloom_status_t xtbloom_batch_result_init(xtbloom_batch_result_t *r, size_t n) {
+  return init_zero(r, n);
+}
+xtbloom_status_t xtbloom_context_create(
+    const xtbloom_context_options_t *o, xtbloom_context_t **c) {
+  (void)o;
+  ++g_context_creates;
+  *c = (xtbloom_context_t *)(uintptr_t)0x100u;
+  return XTBLOOM_STATUS_SUCCESS;
+}
+void xtbloom_context_destroy(xtbloom_context_t *c) { (void)c; }
+xtbloom_backend_t xtbloom_context_get_backend(const xtbloom_context_t *c) {
+  (void)c;
+  return XTBLOOM_BACKEND_CPU;
+}
+int32_t xtbloom_context_get_device_id(const xtbloom_context_t *c) {
+  (void)c;
+  return -1;
+}
+xtbloom_status_t xtbloom_plan_create(
+    xtbloom_context_t *c, const xtbloom_batch_t *b,
+    const xtbloom_compute_options_t *o, xtbloom_plan_t **p) {
+  (void)c; (void)b;
+  ++g_plan_creates;
+  g_last_flags = o->flags;
+  *p = (xtbloom_plan_t *)(uintptr_t)0x200u;
+  return XTBLOOM_STATUS_SUCCESS;
+}
+void xtbloom_plan_destroy(xtbloom_plan_t *p) { (void)p; }
+static void fill_outputs(const xtbloom_batch_t *b, const xtbloom_compute_options_t *o,
+                         xtbloom_batch_result_t *r) {
+  g_last_flags = o->flags;
+  g_charges_bound = (r->atomic_charges.data != NULL) ? 1 : 0;
+  double *e = (double *)r->energies.data;
+  double *f = (double *)r->forces.data;
+  int32_t *it = (int32_t *)r->scc_iterations.data;
+  uint8_t *cv = (uint8_t *)r->scc_converged.data;
+  int32_t *st = (int32_t *)r->per_system_status.data;
+  for (int64_t i = 0; i < b->batch_size; ++i) {
+    e[i] = -1.25;
+    it[i] = 4;
+    cv[i] = 1u;
+    st[i] = 0;
+  }
+  for (int64_t i = 0; i < b->total_atoms * 3; ++i) f[i] = 0.5;
+}
+xtbloom_status_t xtbloom_plan_compute(
+    xtbloom_plan_t *p, const xtbloom_batch_t *b,
+    const xtbloom_compute_options_t *o, xtbloom_batch_result_t *r) {
+  (void)p;
+  ++g_plan_computes;
+  fill_outputs(b, o, r);
+  return XTBLOOM_STATUS_SUCCESS;
+}
+xtbloom_status_t xtbloom_compute(
+    xtbloom_context_t *c, const xtbloom_batch_t *b,
+    const xtbloom_compute_options_t *o, xtbloom_batch_result_t *r) {
+  (void)c;
+  ++g_raw_computes;
+  fill_outputs(b, o, r);
+  return XTBLOOM_STATUS_SUCCESS;
+}
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [
+            compiler,
+            "-shared",
+            "-fPIC",
+            f"-I{stub_inc.parent}",
+            f"-I{repo_include}",
+            str(spy_c),
+            "-o",
+            str(spy_so),
+        ],
+        check=True,
+    )
+    script = r"""
+import ctypes
+import sys
+import torch
+
+spy = ctypes.CDLL(sys.argv[2], mode=ctypes.RTLD_GLOBAL)
+torch.ops.load_library(sys.argv[1])
+
+atomic_numbers = torch.tensor([8, 1, 1], dtype=torch.int32)
+atom_offsets = torch.tensor([0, 3], dtype=torch.int64)
+molecular_charges = torch.zeros(1, dtype=torch.float64)
+unpaired_electrons = torch.zeros(1, dtype=torch.int32)
+spin_channels = torch.ones(1, dtype=torch.int32)
+
+for step in range(4):
+    positions = torch.full((3, 3), 0.1 * step, dtype=torch.float64)
+    out_e = torch.empty(1, dtype=torch.float64)
+    out_f = torch.empty((3, 3), dtype=torch.float64)
+    torch.ops.xtbloom._xtbloom_torch_forward(
+        positions, atomic_numbers, atom_offsets, molecular_charges,
+        unpaired_electrons, spin_channels, atomic_numbers, atom_offsets,
+        molecular_charges, unpaired_electrons, spin_channels,
+        0, 0, 0, 0, 0,
+        out_e, out_f,
+        2, 1, -1, 1, 0, 50, 1.0e-6, 1.0e-8, 300.0, 1, 8, 0.4, 0,
+    )
+
+assert spy.spy_context_creates() == 1, spy.spy_context_creates()
+assert spy.spy_plan_creates() == 1, spy.spy_plan_creates()
+assert spy.spy_plan_computes() == 4, spy.spy_plan_computes()
+assert spy.spy_raw_computes() == 0, spy.spy_raw_computes()
+assert spy.spy_last_flags() == 0x3, hex(spy.spy_last_flags())
+assert spy.spy_charges_bound() == 0, spy.spy_charges_bound()
+"""
+    env = os.environ.copy()
+    env["XTBLOOM_LIBRARY"] = str(spy_so)
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(extension), str(spy_so)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert completed.returncode == 0, completed.stderr + completed.stdout
+
+
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
