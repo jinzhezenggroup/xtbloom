@@ -430,6 +430,12 @@ endfunction()
       xtbloom_cpu_public_inference_test xtbloom.gfn1.public_inference
     )
 
+    xtbloom_add_cxx_test(xtbloom_gfn2_scc_initial_state_test LINALG_RUNTIME
+      TEST_NAME xtbloom.gfn2.scc_initial_state
+      SOURCES tests/gfn2_scc_initial_state_test.cpp
+      LIBRARIES xtbloom::xtbloom Threads::Threads
+    )
+
     # Issue #360 regression: compile the public CPU runtime into a standalone
     # test binary with deterministic worker observability. The production
     # shared library remains free of test hooks, while this binary still calls

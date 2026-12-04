@@ -143,6 +143,29 @@ def test_partial_request_api_is_incompatible() -> None:
         library._configure_request_api(fake)
 
 
+def test_gfn2_scc_api_symbol_group_probing() -> None:
+    """Configure the additive GFN2 SCC symbol group only when complete."""
+    empty = _FakeLibrary()
+    assert not library._configure_gfn2_scc_api(empty)
+    assert not library.gfn2_scc_api_available(empty)
+    with pytest.raises(XTBloomRuntimeError, match="GFN2 SCC initial-state"):
+        library.require_gfn2_scc_api(empty)
+
+    complete = _FakeLibrary()
+    for name in library._GFN2_SCC_API_SYMBOLS:
+        setattr(complete, name, _FakeSymbol())
+    assert library._configure_gfn2_scc_api(complete)
+    assert library.gfn2_scc_api_available(complete)
+    assert library.require_gfn2_scc_api(complete) is complete
+
+    partial = _FakeLibrary()
+    for name in library._GFN2_SCC_API_SYMBOLS:
+        if name != "xtbloom_compute_gfn2_scc":
+            setattr(partial, name, _FakeSymbol())
+    with pytest.raises(XTBloomRuntimeError, match="xtbloom_compute_gfn2_scc"):
+        library._configure_gfn2_scc_api(partial)
+
+
 @pytest.mark.parametrize("supports_v3", [False, True])
 def test_compute_options_v3_capability_probe(supports_v3: bool) -> None:
     """Distinguish a legacy future-size initializer from a complete V3 one."""
@@ -393,6 +416,15 @@ def test_abi_struct_sizes() -> None:
     assert request_info.completion_status == library.STATUS_SUCCESS
     assert request_info.result_flags == 0
     assert request_info.reserved == 0
+    assert library.GFN2_SCC_STATE_SCHEMA_REDUCED_V1 == 1
+    assert ctypes.sizeof(library.Gfn2SccStateInfo) == 80
+    assert library.Gfn2SccStateInfo.representation_hash.offset == 72
+    assert ctypes.sizeof(library.Gfn2SccStateView) == 224
+    assert library.Gfn2SccStateView.shell_offsets.offset == 80
+    assert ctypes.sizeof(library.Gfn2SccStateExport) == 224
+    assert library.Gfn2SccStateExport.shell_offsets.offset == 80
+    assert ctypes.sizeof(library.Gfn2SccObservation) == 184
+    assert library.Gfn2SccObservation.consumed_shell_charges.offset == 16
 
 
 def test_method_aliases_and_gfn1_backend_policy() -> None:

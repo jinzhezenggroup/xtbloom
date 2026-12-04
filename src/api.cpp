@@ -1596,6 +1596,206 @@ xtbloom_status_t xtbloom_result_owner_export_dltensor(const xtbloom_result_owner
   }
 }
 
+xtbloom_status_t xtbloom_gfn2_scc_state_info_init(xtbloom_gfn2_scc_state_info_t* info,
+                                                  size_t struct_size) {
+  const xtbloom_status_t status = initialize_structure(
+      info, struct_size, XTBLOOM_GFN2_SCC_STATE_INFO_V1_SIZE, "GFN2 SCC state info");
+  if (status != XTBLOOM_STATUS_SUCCESS) {
+    return status;
+  }
+  info->schema_version = XTBLOOM_GFN2_SCC_STATE_SCHEMA_REDUCED_V1;
+  info->model = XTBLOOM_MODEL_GFN2_XTB;
+  return XTBLOOM_STATUS_SUCCESS;
+}
+
+xtbloom_status_t xtbloom_gfn2_scc_state_view_init(xtbloom_gfn2_scc_state_view_t* state,
+                                                  size_t struct_size) {
+  const xtbloom_status_t status = initialize_structure(
+      state, struct_size, XTBLOOM_GFN2_SCC_STATE_VIEW_V1_SIZE, "GFN2 SCC state view");
+  if (status != XTBLOOM_STATUS_SUCCESS) {
+    return status;
+  }
+  state->schema_version = XTBLOOM_GFN2_SCC_STATE_SCHEMA_REDUCED_V1;
+  state->model = XTBLOOM_MODEL_GFN2_XTB;
+  return XTBLOOM_STATUS_SUCCESS;
+}
+
+xtbloom_status_t xtbloom_gfn2_scc_state_export_init(xtbloom_gfn2_scc_state_export_t* state,
+                                                    size_t struct_size) {
+  const xtbloom_status_t status = initialize_structure(
+      state, struct_size, XTBLOOM_GFN2_SCC_STATE_EXPORT_V1_SIZE, "GFN2 SCC state export");
+  if (status != XTBLOOM_STATUS_SUCCESS) {
+    return status;
+  }
+  state->schema_version = XTBLOOM_GFN2_SCC_STATE_SCHEMA_REDUCED_V1;
+  state->model = XTBLOOM_MODEL_GFN2_XTB;
+  return XTBLOOM_STATUS_SUCCESS;
+}
+
+xtbloom_status_t xtbloom_gfn2_scc_observation_init(xtbloom_gfn2_scc_observation_t* observation,
+                                                   size_t struct_size) {
+  return initialize_structure(observation, struct_size, XTBLOOM_GFN2_SCC_OBSERVATION_V1_SIZE,
+                              "GFN2 SCC observation");
+}
+
+xtbloom_status_t xtbloom_gfn2_scc_query_state_info(const xtbloom_batch_t* batch,
+                                                   const xtbloom_compute_options_t* options,
+                                                   xtbloom_gfn2_scc_state_info_t* info,
+                                                   xtbloom_buffer_t shell_offsets,
+                                                   xtbloom_buffer_t orbital_offsets,
+                                                   xtbloom_buffer_t valence_electrons) {
+  if (!valid_header(info, XTBLOOM_GFN2_SCC_STATE_INFO_V1_SIZE)) {
+    return fail(XTBLOOM_STATUS_INVALID_ARGUMENT,
+                "GFN2 SCC state info is NULL, too small, or uses an unsupported API version");
+  }
+  try {
+    xtbloom::detail::DescriptorValidationResult validation =
+        xtbloom::detail::validate_plan_descriptor_structure_for_dispatch(XTBLOOM_BACKEND_CPU, batch,
+                                                                         options);
+    if (!validation.ok()) {
+      return fail(validation.status, std::move(validation.error));
+    }
+    std::string route_error;
+    xtbloom::detail::ModelBackendRoute model_route =
+        xtbloom::detail::ModelBackendRoute::kUnavailable;
+    const xtbloom_status_t model_status = xtbloom::detail::validate_model_dispatch(
+        options->model, XTBLOOM_BACKEND_CPU, route_error, &model_route);
+    if (model_status != XTBLOOM_STATUS_SUCCESS) {
+      return fail(model_status, std::move(route_error));
+    }
+    if (options->model != XTBLOOM_MODEL_GFN2_XTB) {
+      return fail(XTBLOOM_STATUS_NOT_SUPPORTED,
+                  "GFN2 SCC state metadata queries require XTBLOOM_MODEL_GFN2_XTB");
+    }
+    const xtbloom::detail::DescriptorValidationResult availability =
+        xtbloom::detail::validate_compute_execution_availability(XTBLOOM_BACKEND_CPU, *batch,
+                                                                 *options);
+    if (!availability.ok()) {
+      return fail(availability.status, std::move(availability.error));
+    }
+    if ((options->flags & XTBLOOM_COMPUTE_STRAIN_DERIVATIVES) != 0u) {
+      return fail(XTBLOOM_STATUS_NOT_SUPPORTED,
+                  "GFN2 SCC initial-state transactions support nonperiodic molecular batches only");
+    }
+    std::string error;
+    const xtbloom_status_t status = xtbloom::detail::query_gfn2_cpu_scc_state_info(
+        *batch, *options, *info, shell_offsets, orbital_offsets, valence_electrons, error);
+    if (status != XTBLOOM_STATUS_SUCCESS) {
+      return fail(status, std::move(error));
+    }
+    last_error.clear();
+    return XTBLOOM_STATUS_SUCCESS;
+  } catch (const std::bad_alloc&) {
+    return fail(XTBLOOM_STATUS_ALLOCATION_FAILED,
+                "failed to allocate temporary storage while querying GFN2 SCC state info");
+  } catch (const std::exception& exception) {
+    return fail(XTBLOOM_STATUS_INTERNAL_ERROR, exception.what());
+  } catch (...) {
+    return fail(XTBLOOM_STATUS_INTERNAL_ERROR,
+                "unknown exception while querying GFN2 SCC state info");
+  }
+}
+
+xtbloom_status_t xtbloom_compute_gfn2_scc(xtbloom_context_t* context, const xtbloom_batch_t* batch,
+                                          const xtbloom_compute_options_t* options,
+                                          const xtbloom_gfn2_scc_state_view_t* initial_state,
+                                          xtbloom_batch_result_t* result,
+                                          xtbloom_gfn2_scc_state_export_t* exported_state,
+                                          xtbloom_gfn2_scc_observation_t* observation) {
+  if (context == nullptr || context->implementation == nullptr) {
+    return fail(XTBLOOM_STATUS_INVALID_ARGUMENT, "context is NULL");
+  }
+#if defined(XTBLOOM_PUBLIC_SCC_SNAPSHOT_TESTING)
+  context->public_scc_snapshot_ready = false;
+  ++context->public_compute_sequence;
+#endif
+  if (context->implementation->backend != XTBLOOM_BACKEND_CPU) {
+    return fail(XTBLOOM_STATUS_NOT_SUPPORTED,
+                "GFN2 SCC initial-state transactions are supported only on CPU contexts");
+  }
+  if (initial_state != nullptr &&
+      !valid_header(initial_state, XTBLOOM_GFN2_SCC_STATE_VIEW_V1_SIZE)) {
+    return fail(XTBLOOM_STATUS_INVALID_ARGUMENT,
+                "GFN2 SCC initial_state is too small or uses an unsupported API version");
+  }
+  if (exported_state != nullptr &&
+      !valid_header(exported_state, XTBLOOM_GFN2_SCC_STATE_EXPORT_V1_SIZE)) {
+    return fail(XTBLOOM_STATUS_INVALID_ARGUMENT,
+                "GFN2 SCC exported_state is too small or uses an unsupported API version");
+  }
+  if (observation != nullptr && !valid_header(observation, XTBLOOM_GFN2_SCC_OBSERVATION_V1_SIZE)) {
+    return fail(XTBLOOM_STATUS_INVALID_ARGUMENT,
+                "GFN2 SCC observation is too small or uses an unsupported API version");
+  }
+
+  try {
+    std::unique_lock<std::mutex> cpu_transaction(context->implementation->cpu_transaction_mutex);
+    xtbloom::detail::DescriptorValidationResult validation =
+        xtbloom::detail::validate_compute_descriptors_for_dispatch(XTBLOOM_BACKEND_CPU, batch,
+                                                                   options, result);
+    if (!validation.ok()) {
+      return fail(validation.status, std::move(validation.error));
+    }
+    std::string route_error;
+    xtbloom::detail::ModelBackendRoute model_route =
+        xtbloom::detail::ModelBackendRoute::kUnavailable;
+    const xtbloom_status_t model_status = xtbloom::detail::validate_model_dispatch(
+        options->model, XTBLOOM_BACKEND_CPU, route_error, &model_route);
+    if (model_status != XTBLOOM_STATUS_SUCCESS) {
+      return fail(model_status, std::move(route_error));
+    }
+    if (options->model != XTBLOOM_MODEL_GFN2_XTB) {
+      return fail(XTBLOOM_STATUS_NOT_SUPPORTED,
+                  "GFN2 SCC initial-state transactions require XTBLOOM_MODEL_GFN2_XTB");
+    }
+    const xtbloom::detail::DescriptorValidationResult availability =
+        xtbloom::detail::validate_compute_execution_availability(XTBLOOM_BACKEND_CPU, *batch,
+                                                                 *options);
+    if (!availability.ok()) {
+      return fail(availability.status, std::move(availability.error));
+    }
+    const xtbloom::detail::DescriptorValidationResult lattice_availability =
+        xtbloom::detail::validate_host_lattice_execution_availability(*batch, options->model);
+    if (!lattice_availability.ok()) {
+      return fail(lattice_availability.status, std::move(lattice_availability.error));
+    }
+    if ((options->flags & XTBLOOM_COMPUTE_STRAIN_DERIVATIVES) != 0u) {
+      return fail(XTBLOOM_STATUS_NOT_SUPPORTED,
+                  "GFN2 SCC initial-state transactions support nonperiodic molecular batches only");
+    }
+
+    std::string error;
+    const xtbloom_status_t cache_status =
+        xtbloom::detail::ensure_gfn2_cpu_execution_cache(*context->implementation, error);
+    if (cache_status != XTBLOOM_STATUS_SUCCESS) {
+      return fail(cache_status, std::move(error));
+    }
+    const std::shared_ptr<xtbloom::detail::Gfn2CpuExecutionCache>& cache =
+        context->implementation->gfn2_cpu_execution_cache;
+    if (cache == nullptr) {
+      return fail(XTBLOOM_STATUS_INTERNAL_ERROR, "CPU context does not own a GFN2 execution cache");
+    }
+    const xtbloom_status_t status = xtbloom::detail::execute_gfn2_cpu_scc_transaction(
+        *cache, *batch, *options, initial_state, *result, exported_state, observation, error);
+    if (status != XTBLOOM_STATUS_SUCCESS) {
+      return fail(status, std::move(error));
+    }
+#if defined(XTBLOOM_PUBLIC_SCC_SNAPSHOT_TESTING)
+    context->public_scc_snapshot_ready = batch->batch_size > 0;
+#endif
+    last_error.clear();
+    return XTBLOOM_STATUS_SUCCESS;
+  } catch (const std::bad_alloc&) {
+    return fail(XTBLOOM_STATUS_ALLOCATION_FAILED,
+                "failed to allocate CPU GFN2 SCC transaction execution state");
+  } catch (const std::exception& exception) {
+    return fail(XTBLOOM_STATUS_INTERNAL_ERROR, exception.what());
+  } catch (...) {
+    return fail(XTBLOOM_STATUS_INTERNAL_ERROR,
+                "unknown exception while executing a GFN2 SCC transaction");
+  }
+}
+
 }  // extern "C"
 
 #if defined(XTBLOOM_PUBLIC_SCC_SNAPSHOT_TESTING)

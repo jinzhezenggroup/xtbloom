@@ -27,6 +27,9 @@
 #define EXPECTED_RESULT_STRAIN_OFFSET 280
 #define EXPECTED_RESULT_V3_SIZE 304
 #define EXPECTED_DLPACK_SHAPE_OFFSET 40
+#define EXPECTED_GFN2_SCC_STATE_VIEW_SIZE 224
+#define EXPECTED_GFN2_SCC_STATE_EXPORT_SIZE 224
+#define EXPECTED_GFN2_SCC_OBSERVATION_SIZE 184
 #elif UINTPTR_MAX == UINT32_MAX
 #define EXPECTED_CONTEXT_OPTIONS_SIZE 28
 #define EXPECTED_BUFFER_SIZE 16
@@ -50,12 +53,25 @@
 #define EXPECTED_RESULT_STRAIN_OFFSET 192
 #define EXPECTED_RESULT_V3_SIZE 208
 #define EXPECTED_DLPACK_SHAPE_OFFSET 36
+#define EXPECTED_GFN2_SCC_STATE_VIEW_SIZE 176
+#define EXPECTED_GFN2_SCC_STATE_EXPORT_SIZE 176
+#define EXPECTED_GFN2_SCC_OBSERVATION_SIZE 128
 #else
 #error "c_api_test requires a 32-bit or 64-bit pointer ABI"
 #endif
 
 _Static_assert(XTBLOOM_COMPUTE_OPTIONS_V1_SIZE == 48,
                "compute-options ABI-v1 prefix must remain 48 bytes");
+_Static_assert(XTBLOOM_GFN2_SCC_STATE_INFO_V1_SIZE == 80,
+               "GFN2 SCC state-info ABI-v1 image must remain 80 bytes");
+_Static_assert(sizeof(xtbloom_gfn2_scc_state_info_t) == XTBLOOM_GFN2_SCC_STATE_INFO_V1_SIZE,
+               "GFN2 SCC state-info layout must end at ABI v1");
+_Static_assert(XTBLOOM_GFN2_SCC_STATE_VIEW_V1_SIZE == EXPECTED_GFN2_SCC_STATE_VIEW_SIZE,
+               "GFN2 SCC state-view ABI-v1 image must match pointer width");
+_Static_assert(XTBLOOM_GFN2_SCC_STATE_EXPORT_V1_SIZE == EXPECTED_GFN2_SCC_STATE_EXPORT_SIZE,
+               "GFN2 SCC state-export ABI-v1 image must match pointer width");
+_Static_assert(XTBLOOM_GFN2_SCC_OBSERVATION_V1_SIZE == EXPECTED_GFN2_SCC_OBSERVATION_SIZE,
+               "GFN2 SCC observation ABI-v1 image must match pointer width");
 _Static_assert(XTBLOOM_COMPUTE_OPTIONS_V2_SIZE == 56,
                "compute-options ABI-v2 prefix must remain 56 bytes");
 _Static_assert(XTBLOOM_COMPUTE_OPTIONS_V3_SIZE == 80,
@@ -652,6 +668,127 @@ static int check_capability_reporting_boundary(xtbloom_context_t* cpu_context) {
   return 1;
 }
 
+static int check_gfn2_scc_descriptors_and_probes(xtbloom_context_t* cpu_context) {
+  xtbloom_gfn2_scc_state_info_t info;
+  xtbloom_gfn2_scc_state_view_t view;
+  xtbloom_gfn2_scc_state_export_t exported;
+  xtbloom_gfn2_scc_observation_t observation;
+
+  if (xtbloom_gfn2_scc_state_info_init(&info, sizeof(info)) != XTBLOOM_STATUS_SUCCESS ||
+      info.struct_size != sizeof(info) || info.api_version != XTBLOOM_API_VERSION ||
+      info.schema_version != XTBLOOM_GFN2_SCC_STATE_SCHEMA_REDUCED_V1 ||
+      info.model != XTBLOOM_MODEL_GFN2_XTB) {
+    return 0;
+  }
+  if (xtbloom_gfn2_scc_state_view_init(&view, sizeof(view)) != XTBLOOM_STATUS_SUCCESS ||
+      view.struct_size != sizeof(view) || view.api_version != XTBLOOM_API_VERSION ||
+      view.schema_version != XTBLOOM_GFN2_SCC_STATE_SCHEMA_REDUCED_V1 ||
+      view.model != XTBLOOM_MODEL_GFN2_XTB) {
+    return 0;
+  }
+  if (xtbloom_gfn2_scc_state_export_init(&exported, sizeof(exported)) != XTBLOOM_STATUS_SUCCESS ||
+      exported.struct_size != sizeof(exported) || exported.api_version != XTBLOOM_API_VERSION ||
+      exported.schema_version != XTBLOOM_GFN2_SCC_STATE_SCHEMA_REDUCED_V1 ||
+      exported.model != XTBLOOM_MODEL_GFN2_XTB) {
+    return 0;
+  }
+  if (xtbloom_gfn2_scc_observation_init(&observation, sizeof(observation)) !=
+          XTBLOOM_STATUS_SUCCESS ||
+      observation.struct_size != sizeof(observation) ||
+      observation.api_version != XTBLOOM_API_VERSION) {
+    return 0;
+  }
+  if (xtbloom_gfn2_scc_state_info_init(&info, sizeof(info) - 1u) !=
+          XTBLOOM_STATUS_INVALID_ARGUMENT ||
+      xtbloom_gfn2_scc_state_view_init(&view, sizeof(view) - 1u) !=
+          XTBLOOM_STATUS_INVALID_ARGUMENT ||
+      xtbloom_gfn2_scc_state_export_init(&exported, sizeof(exported) - 1u) !=
+          XTBLOOM_STATUS_INVALID_ARGUMENT ||
+      xtbloom_gfn2_scc_observation_init(&observation, sizeof(observation) - 1u) !=
+          XTBLOOM_STATUS_INVALID_ARGUMENT) {
+    return 0;
+  }
+
+  /* Query state metadata on H2 without requiring an LP64 linear-algebra runtime. */
+  const int64_t atom_offsets[2] = {0, 2};
+  const int32_t atomic_numbers[2] = {1, 1};
+  const double positions[6] = {-0.70, 0.0, 0.0, 0.70, 0.0, 0.0};
+  const double charges[1] = {0.0};
+  const int32_t uhf[1] = {0};
+  xtbloom_batch_t batch;
+  xtbloom_compute_options_t options;
+  xtbloom_batch_result_t result;
+  if (xtbloom_batch_init(&batch, sizeof(batch)) != XTBLOOM_STATUS_SUCCESS ||
+      xtbloom_compute_options_init(&options, sizeof(options)) != XTBLOOM_STATUS_SUCCESS ||
+      xtbloom_batch_result_init(&result, sizeof(result)) != XTBLOOM_STATUS_SUCCESS) {
+    return 0;
+  }
+  batch.batch_size = 1;
+  batch.total_atoms = 2;
+  batch.atom_offsets.data = atom_offsets;
+  batch.atom_offsets.size_bytes = sizeof(atom_offsets);
+  batch.atomic_numbers.data = atomic_numbers;
+  batch.atomic_numbers.size_bytes = sizeof(atomic_numbers);
+  batch.positions.data = positions;
+  batch.positions.size_bytes = sizeof(positions);
+  batch.molecular_charges.data = charges;
+  batch.molecular_charges.size_bytes = sizeof(charges);
+  batch.unpaired_electrons.data = uhf;
+  batch.unpaired_electrons.size_bytes = sizeof(uhf);
+  options.flags = XTBLOOM_COMPUTE_ENERGY;
+
+  int64_t shell_offsets[2] = {-1, -1};
+  int64_t orbital_offsets[2] = {-1, -1};
+  double valence_electrons[1] = {-1.0};
+  xtbloom_buffer_t shell_buf = {shell_offsets, sizeof(shell_offsets), XTBLOOM_MEMORY_HOST, 0u};
+  xtbloom_buffer_t orb_buf = {orbital_offsets, sizeof(orbital_offsets), XTBLOOM_MEMORY_HOST, 0u};
+  xtbloom_buffer_t nel_buf = {valence_electrons, sizeof(valence_electrons), XTBLOOM_MEMORY_HOST,
+                              0u};
+  if (xtbloom_gfn2_scc_state_info_init(&info, sizeof(info)) != XTBLOOM_STATUS_SUCCESS ||
+      xtbloom_gfn2_scc_query_state_info(&batch, &options, &info, shell_buf, orb_buf, nel_buf) !=
+          XTBLOOM_STATUS_SUCCESS) {
+    return 0;
+  }
+  if (info.batch_size != 1 || info.total_atoms != 2 || info.total_shells != 2 ||
+      info.total_orbitals != 2 || info.total_spin_shells != 2 || info.total_spin_atoms != 2 ||
+      info.total_hamiltonian_elements != 4 || info.representation_hash == 0u ||
+      shell_offsets[0] != 0 || shell_offsets[1] != 2 || orbital_offsets[0] != 0 ||
+      orbital_offsets[1] != 2 || valence_electrons[0] != 2.0) {
+    return 0;
+  }
+
+  /* Verify pre-backend rejection of GFN1 and WARM + initial_state. */
+  double energy = 99.5;
+  int32_t iterations = 17;
+  uint8_t converged = 1u;
+  xtbloom_status_t per_system = XTBLOOM_STATUS_INTERNAL_ERROR;
+  result.flags = 0x24681357u;
+  result.energies.data = &energy;
+  result.energies.size_bytes = sizeof(energy);
+  result.scc_iterations.data = &iterations;
+  result.scc_iterations.size_bytes = sizeof(iterations);
+  result.scc_converged.data = &converged;
+  result.scc_converged.size_bytes = sizeof(converged);
+  result.per_system_status.data = &per_system;
+  result.per_system_status.size_bytes = sizeof(per_system);
+
+  options.model = XTBLOOM_MODEL_GFN1_XTB;
+  if (xtbloom_compute_gfn2_scc(cpu_context, &batch, &options, NULL, &result, NULL, NULL) !=
+          XTBLOOM_STATUS_NOT_SUPPORTED ||
+      energy != 99.5 || result.flags != 0x24681357u) {
+    return 0;
+  }
+  options.model = XTBLOOM_MODEL_GFN2_XTB;
+  options.scc_start_mode = XTBLOOM_SCC_START_WARM;
+  if (xtbloom_gfn2_scc_state_view_init(&view, sizeof(view)) != XTBLOOM_STATUS_SUCCESS ||
+      xtbloom_compute_gfn2_scc(cpu_context, &batch, &options, &view, &result, NULL, NULL) !=
+          XTBLOOM_STATUS_INVALID_ARGUMENT ||
+      energy != 99.5 || result.flags != 0x24681357u) {
+    return 0;
+  }
+  return 1;
+}
+
 int main(void) {
   if (XTBLOOM_MODEL_GFN1_XTB != 1 || XTBLOOM_MODEL_GFN2_XTB != 2) {
     fprintf(stderr, "public model tag values must remain stable\n");
@@ -667,7 +804,8 @@ int main(void) {
       sizeof(xtbloom_result_flag_t) != sizeof(int32_t) ||
       sizeof(xtbloom_request_state_t) != sizeof(int32_t) ||
       sizeof(xtbloom_interaction_type_t) != sizeof(int32_t) ||
-      sizeof(xtbloom_periodic_axes_t) != sizeof(int32_t)) {
+      sizeof(xtbloom_periodic_axes_t) != sizeof(int32_t) ||
+      sizeof(xtbloom_gfn2_scc_state_schema_t) != sizeof(int32_t)) {
     fprintf(stderr, "public ABI tags and flags must all be 32-bit\n");
     return 1;
   }
@@ -762,6 +900,12 @@ int main(void) {
             xtbloom_get_last_error());
     xtbloom_context_destroy(context);
     return 11;
+  }
+  if (!check_gfn2_scc_descriptors_and_probes(context)) {
+    fprintf(stderr, "GFN2 SCC initial-state descriptor probe failed: %s\n",
+            xtbloom_get_last_error());
+    xtbloom_context_destroy(context);
+    return 12;
   }
 
   xtbloom_context_destroy(context);

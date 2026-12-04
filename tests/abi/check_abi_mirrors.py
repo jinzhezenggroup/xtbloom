@@ -44,6 +44,10 @@ STRUCT_NAME_MAP: dict[str, str] = {
     "xtbloom_request_info_t": "RequestInfo",
     "xtbloom_result_owner_options_t": "ResultOwnerOptions",
     "xtbloom_dlpack_view_t": "DlpackView",
+    "xtbloom_gfn2_scc_state_info_t": "Gfn2SccStateInfo",
+    "xtbloom_gfn2_scc_state_view_t": "Gfn2SccStateView",
+    "xtbloom_gfn2_scc_state_export_t": "Gfn2SccStateExport",
+    "xtbloom_gfn2_scc_observation_t": "Gfn2SccObservation",
 }
 
 SCALAR_DEFINE_NAMES: tuple[str, ...] = (

@@ -61,6 +61,11 @@ class Gfn2CpuExecutionCache {
                                                       const xtbloom_compute_options_t& options,
                                                       xtbloom_batch_result_t& result,
                                                       std::string& error);
+  friend xtbloom_status_t execute_gfn2_cpu_scc_transaction(
+      Gfn2CpuExecutionCache& cache, const xtbloom_batch_t& batch,
+      const xtbloom_compute_options_t& options, const xtbloom_gfn2_scc_state_view_t* initial_state,
+      xtbloom_batch_result_t& result, xtbloom_gfn2_scc_state_export_t* exported_state,
+      xtbloom_gfn2_scc_observation_t* observation, std::string& error);
   friend xtbloom_status_t prepare_restricted_gfn2_cpu(Gfn2CpuExecutionCache& cache,
                                                       const xtbloom_batch_t& batch,
                                                       const xtbloom_compute_options_t& options,
@@ -138,6 +143,17 @@ xtbloom_status_t execute_restricted_gfn2_cpu(Gfn2CpuExecutionCache& cache,
                                              const xtbloom_batch_t& batch,
                                              const xtbloom_compute_options_t& options,
                                              xtbloom_batch_result_t& result, std::string& error);
+
+xtbloom_status_t query_gfn2_cpu_scc_state_info(
+    const xtbloom_batch_t& batch, const xtbloom_compute_options_t& options,
+    xtbloom_gfn2_scc_state_info_t& info, xtbloom_buffer_t shell_offsets,
+    xtbloom_buffer_t orbital_offsets, xtbloom_buffer_t valence_electrons, std::string& error);
+
+xtbloom_status_t execute_gfn2_cpu_scc_transaction(
+    Gfn2CpuExecutionCache& cache, const xtbloom_batch_t& batch,
+    const xtbloom_compute_options_t& options, const xtbloom_gfn2_scc_state_view_t* initial_state,
+    xtbloom_batch_result_t& result, xtbloom_gfn2_scc_state_export_t* exported_state,
+    xtbloom_gfn2_scc_observation_t* observation, std::string& error);
 
 /*
  * Allocation-permitted fixed-topology setup for a public plan.

@@ -1817,6 +1817,728 @@ class BatchResult:
         return names[attribute]
 
 
+# --- GFN2 SCC initial-state transactions -------------------------------------------
+
+
+@dataclass(frozen=True)
+class Gfn2SccStateInfo:
+    """Canonical GFN2 reduced SCC state extents and representation hash."""
+
+    schema_version: int
+    model: int
+    batch_size: int
+    total_atoms: int
+    total_shells: int
+    total_orbitals: int
+    total_spin_shells: int
+    total_spin_atoms: int
+    total_hamiltonian_elements: int
+    representation_hash: int
+    shell_offsets: np.ndarray
+    orbital_offsets: np.ndarray
+    valence_electrons: np.ndarray
+
+
+@dataclass(frozen=True)
+class Gfn2SccState:
+    """Caller-owned GFN2 reduced SCC electronic state for one molecular batch.
+
+    All arrays use atomic units in tblite's charge/magnetization spin
+    representation: ``shell_charges`` has shape ``(total_spin_shells,)`` in
+    ``e``, ``atomic_dipoles`` has shape ``(total_spin_atoms, 3)`` in
+    ``bohr * e`` (``[x, y, z]``), and ``atomic_quadrupoles`` has shape
+    ``(total_spin_atoms, 6)`` in ``bohr^2 * e``
+    (``[xx, xy, yy, xz, yz, zz]``).
+    """
+
+    schema_version: int
+    model: int
+    batch_size: int
+    total_atoms: int
+    total_shells: int
+    total_orbitals: int
+    total_spin_shells: int
+    total_spin_atoms: int
+    representation_hash: int
+    shell_charges: np.ndarray
+    atomic_dipoles: np.ndarray
+    atomic_quadrupoles: np.ndarray
+    shell_offsets: np.ndarray | None = None
+    orbital_offsets: np.ndarray | None = None
+    valence_electrons: np.ndarray | None = None
+    valid: bool = True
+
+    @classmethod
+    def from_info(
+        cls,
+        info: Gfn2SccStateInfo,
+        *,
+        shell_charges: np.ndarray,
+        atomic_dipoles: np.ndarray,
+        atomic_quadrupoles: np.ndarray,
+        include_offsets: bool = True,
+    ) -> Gfn2SccState:
+        """Construct a caller-owned state bound to a queried ``Gfn2SccStateInfo``."""
+        return cls(
+            schema_version=info.schema_version,
+            model=info.model,
+            batch_size=info.batch_size,
+            total_atoms=info.total_atoms,
+            total_shells=info.total_shells,
+            total_orbitals=info.total_orbitals,
+            total_spin_shells=info.total_spin_shells,
+            total_spin_atoms=info.total_spin_atoms,
+            representation_hash=info.representation_hash,
+            shell_charges=np.ascontiguousarray(shell_charges, dtype=np.float64),
+            atomic_dipoles=np.ascontiguousarray(atomic_dipoles, dtype=np.float64),
+            atomic_quadrupoles=np.ascontiguousarray(
+                atomic_quadrupoles, dtype=np.float64
+            ),
+            shell_offsets=(
+                np.array(info.shell_offsets, copy=True) if include_offsets else None
+            ),
+            orbital_offsets=(
+                np.array(info.orbital_offsets, copy=True) if include_offsets else None
+            ),
+            valence_electrons=(
+                np.array(info.valence_electrons, copy=True) if include_offsets else None
+            ),
+            valid=True,
+        )
+
+
+@dataclass(frozen=True)
+class Gfn2SccObservation:
+    """Read-only iteration-1 SCC diagnostic snapshot."""
+
+    consumed_shell_charges: np.ndarray
+    consumed_atomic_charges: np.ndarray
+    consumed_atomic_dipoles: np.ndarray
+    consumed_atomic_quadrupoles: np.ndarray
+    first_hamiltonian: np.ndarray
+    first_residual_rms: np.ndarray
+    first_residual_max: np.ndarray
+
+
+@dataclass(frozen=True)
+class Gfn2SccTransactionResult:
+    """Combined result, optional exported state, and optional iteration-1 observer."""
+
+    result: Result | BatchResult
+    exported_state: Gfn2SccState | None = None
+    observation: Gfn2SccObservation | None = None
+
+
+def _raise_gfn2_scc_status(operation: str, status: int) -> typing.NoReturn:
+    message = (
+        f"{operation} failed with {library.status_string(status)}: "
+        f"{library.get_last_error()}"
+    )
+    if status == library.STATUS_INVALID_ARGUMENT:
+        raise XTBloomValueError(message)
+    if status in (library.STATUS_NOT_SUPPORTED, library.STATUS_NOT_IMPLEMENTED):
+        raise XTBloomNotSupportedError(message)
+    raise XTBloomRuntimeError(message, status)
+
+
+def _marshal_host_batch_and_options(
+    structures: Sequence[Structure],
+    settings: _ComputeSettings,
+    flags: int,
+    scc_start_mode: int,
+    library_instance: ctypes.CDLL,
+) -> tuple[
+    library.Batch,
+    library.ComputeOptions,
+    np.ndarray,
+    np.ndarray | None,
+    int,
+    int,
+    list[object],
+]:
+    nsystems = len(structures)
+    atom_offsets_arr = np.empty(nsystems + 1, dtype=np.int64)
+    atom_offsets_arr[0] = 0
+    molecular_charges_arr = np.empty(nsystems, dtype=np.float64)
+    unpaired_electrons_arr = np.empty(nsystems, dtype=np.int32)
+    spin_channels_arr = np.empty(nsystems, dtype=np.int32)
+    number_parts: list[np.ndarray] = []
+    position_parts: list[np.ndarray] = []
+    point_offsets_list = [0]
+    point_position_parts: list[np.ndarray] = []
+    point_value_parts: list[np.ndarray] = []
+    point_gamma_parts: list[np.ndarray] = []
+    packed_responses = _pack_charge_responses(structures)
+    packed_periodic = _pack_periodic_descriptors(structures)
+    keepalive: list[object] = []
+    field_payload = bytearray()
+    field_descriptors: list[library.Interaction] = []
+
+    running_atoms = 0
+    running_points = 0
+    for system_index, structure in enumerate(structures):
+        numbers_i = np.asarray(structure.numbers, dtype=np.int32)
+        number_parts.append(numbers_i)
+        position_parts.append(np.asarray(structure.positions, dtype=np.float64).ravel())
+        running_atoms += int(numbers_i.size)
+        atom_offsets_arr[system_index + 1] = running_atoms
+        molecular_charges_arr[system_index] = structure.charge
+        unpaired_electrons_arr[system_index] = structure.uhf
+        spin_channels_arr[system_index] = structure.spin_channels
+        if structure.point_charges is not None:
+            points = structure.point_charges
+            values_i = np.asarray(points.charges, dtype=np.float64)
+            point_position_parts.append(
+                np.asarray(points.positions, dtype=np.float64).ravel()
+            )
+            point_value_parts.append(values_i)
+            point_gamma_parts.append(np.asarray(points.gammas, dtype=np.float64))
+            running_points += int(values_i.size)
+        point_offsets_list.append(running_points)
+        if structure.efield is not None:
+            descriptor = library.Interaction()
+            descriptor.type = library.INTERACTION_ELECTRIC_FIELD
+            descriptor.flags = 0
+            descriptor.system_index = system_index
+            descriptor.payload_offset = len(field_payload)
+            descriptor.payload_size = 32
+            field_descriptors.append(descriptor)
+            field_payload.extend(struct.pack("<ii3d", 1, 0, *structure.efield))
+
+    atomic_numbers_arr = (
+        np.concatenate(number_parts)
+        if len(number_parts) > 1
+        else (
+            np.ascontiguousarray(number_parts[0])
+            if number_parts
+            else np.empty(0, dtype=np.int32)
+        )
+    )
+    positions_arr = (
+        np.concatenate(position_parts)
+        if len(position_parts) > 1
+        else (
+            np.ascontiguousarray(position_parts[0])
+            if position_parts
+            else np.empty(0, dtype=np.float64)
+        )
+    )
+
+    batch = library.Batch()
+    library._check_init(
+        "xtbloom_batch_init",
+        library_instance.xtbloom_batch_init(ctypes.byref(batch), ctypes.sizeof(batch)),
+    )
+    batch.batch_size = nsystems
+    batch.total_atoms = running_atoms
+    batch.total_point_charges = running_points
+    batch.total_charge_response_elements = (
+        int(packed_responses[2].size) if packed_responses is not None else 0
+    )
+
+    def bind_input(
+        field_name: str,
+        values: np.ndarray | Sequence[int | float],
+        dtype: npt.DTypeLike,
+    ) -> np.ndarray:
+        owner = np.ascontiguousarray(values, dtype=dtype)
+        if owner.size == 0:
+            setattr(
+                batch,
+                field_name,
+                library.ConstBuffer(None, 0, library.MEMORY_HOST, 0),
+            )
+            return owner
+        keepalive.append(owner)
+        setattr(
+            batch,
+            field_name,
+            library.ConstBuffer(
+                ctypes.cast(owner.ctypes.data, ctypes.c_void_p),
+                owner.nbytes,
+                library.MEMORY_HOST,
+                0,
+            ),
+        )
+        return owner
+
+    bind_input("atom_offsets", atom_offsets_arr, np.int64)
+    bind_input("atomic_numbers", atomic_numbers_arr, np.int32)
+    bind_input("positions", positions_arr, np.float64)
+    bind_input("molecular_charges", molecular_charges_arr, np.float64)
+    bind_input("unpaired_electrons", unpaired_electrons_arr, np.int32)
+    bind_input("spin_channels", spin_channels_arr, np.int32)
+
+    point_offsets_arr: np.ndarray | None = None
+    if running_points:
+        point_offsets_arr = bind_input(
+            "point_charge_offsets", point_offsets_list, np.int64
+        )
+        bind_input(
+            "point_charge_positions", np.concatenate(point_position_parts), np.float64
+        )
+        bind_input("point_charge_values", np.concatenate(point_value_parts), np.float64)
+        bind_input("point_charge_gammas", np.concatenate(point_gamma_parts), np.float64)
+
+    if packed_responses is not None:
+        response_offsets, response_shifts, response_matrix = packed_responses
+        bind_input("atomic_potential_shifts", response_shifts, np.float64)
+        bind_input("charge_response_offsets", response_offsets, np.int64)
+        bind_input("charge_response_matrix", response_matrix, np.float64)
+
+    if packed_periodic is not None:
+        cell_matrices, periodic_axes = packed_periodic
+        bind_input("cell_matrices", cell_matrices, np.float64)
+        bind_input("periodic_axes", periodic_axes, np.int32)
+
+    if field_descriptors:
+        batch.total_interactions = len(field_descriptors)
+        descriptor_owner = (library.Interaction * len(field_descriptors))(
+            *field_descriptors
+        )
+        keepalive.append(descriptor_owner)
+        batch.interaction_descriptors = library.ConstBuffer(
+            ctypes.cast(descriptor_owner, ctypes.c_void_p),
+            ctypes.sizeof(descriptor_owner),
+            library.MEMORY_HOST,
+            0,
+        )
+        payload_bytes = bytes(field_payload)
+        payload_owner = np.frombuffer(payload_bytes, dtype=np.uint8)
+        keepalive.append(payload_owner)
+        batch.interaction_payload = library.ConstBuffer(
+            ctypes.cast(payload_owner.ctypes.data, ctypes.c_void_p),
+            payload_owner.nbytes,
+            library.MEMORY_HOST,
+            0,
+        )
+
+    options = library.ComputeOptions()
+    library._check_init(
+        "xtbloom_compute_options_init",
+        library_instance.xtbloom_compute_options_init(
+            ctypes.byref(options), ctypes.sizeof(options)
+        ),
+    )
+    options.scc_start_mode = int(scc_start_mode)
+    options.model = settings.model
+    options.flags = int(flags)
+    options.max_scc_iterations = int(settings.max_scc_iterations)
+    options.charge_tolerance = float(settings.charge_tolerance)
+    options.energy_tolerance = float(settings.energy_tolerance)
+    options.electronic_temperature = (
+        float(settings.electronic_temperature) * library.KELVIN_TO_HARTREE
+    )
+    options.scc_mixer = int(settings.scc_mixer)
+    options.scc_mixer_history = int(settings.scc_mixer_history)
+    options.scc_mixer_damping = float(settings.scc_mixer_damping)
+    options.determinism = int(settings.determinism)
+    library.require_compute_options_v3(
+        options.scc_mixer,
+        options.scc_mixer_history,
+        options.scc_mixer_damping,
+        options.determinism,
+        library_instance,
+    )
+    return (
+        batch,
+        options,
+        atom_offsets_arr,
+        point_offsets_arr,
+        running_atoms,
+        running_points,
+        keepalive,
+    )
+
+
+def _query_gfn2_scc_state_info(
+    structures: Sequence[Structure], settings: _ComputeSettings
+) -> Gfn2SccStateInfo:
+    library_instance = library.require_gfn2_scc_api()
+    flags = (
+        library.COMPUTE_ENERGY | library.COMPUTE_FORCES | library.COMPUTE_ATOMIC_CHARGES
+    )
+    if any(structure.point_charges is not None for structure in structures):
+        flags |= library.COMPUTE_POINT_CHARGE_FORCES
+    if any(structure.efield is not None for structure in structures):
+        flags |= library.COMPUTE_DIPOLE_MOMENTS
+    batch, options, _, _, _, _, _keepalive = _marshal_host_batch_and_options(
+        structures,
+        settings,
+        flags,
+        library.SCC_START_FRESH,
+        library_instance,
+    )
+    nsystems = len(structures)
+    info = library.Gfn2SccStateInfo()
+    library._check_init(
+        "xtbloom_gfn2_scc_state_info_init",
+        library_instance.xtbloom_gfn2_scc_state_info_init(
+            ctypes.byref(info), ctypes.sizeof(info)
+        ),
+    )
+    shell_buf, shell_offsets = library.empty_result_shape(
+        nsystems + 1, ctypes.c_int64, np.int64
+    )
+    orb_buf, orbital_offsets = library.empty_result_shape(
+        nsystems + 1, ctypes.c_int64, np.int64
+    )
+    nel_buf, valence_electrons = library.empty_result_shape(
+        nsystems, ctypes.c_double, np.float64
+    )
+    status = library_instance.xtbloom_gfn2_scc_query_state_info(
+        ctypes.byref(batch),
+        ctypes.byref(options),
+        ctypes.byref(info),
+        shell_buf,
+        orb_buf,
+        nel_buf,
+    )
+    if status != library.STATUS_SUCCESS:
+        _raise_gfn2_scc_status("xtbloom_gfn2_scc_query_state_info", status)
+    return Gfn2SccStateInfo(
+        schema_version=int(info.schema_version),
+        model=int(info.model),
+        batch_size=int(info.batch_size),
+        total_atoms=int(info.total_atoms),
+        total_shells=int(info.total_shells),
+        total_orbitals=int(info.total_orbitals),
+        total_spin_shells=int(info.total_spin_shells),
+        total_spin_atoms=int(info.total_spin_atoms),
+        total_hamiltonian_elements=int(info.total_hamiltonian_elements),
+        representation_hash=int(info.representation_hash),
+        shell_offsets=shell_offsets,
+        orbital_offsets=orbital_offsets,
+        valence_electrons=valence_electrons,
+    )
+
+
+def _execute_gfn2_scc_transaction(
+    context: Context,
+    structures: Sequence[Structure],
+    settings: _ComputeSettings,
+    *,
+    warm_start: bool,
+    initial_state: Gfn2SccState | None,
+    export_state: bool,
+    observe_first_step: bool,
+) -> tuple[_ComputedBatch, Gfn2SccState | None, Gfn2SccObservation | None]:
+    library_instance = library.require_gfn2_scc_api()
+    flags = (
+        library.COMPUTE_ENERGY | library.COMPUTE_FORCES | library.COMPUTE_ATOMIC_CHARGES
+    )
+    if any(structure.point_charges is not None for structure in structures):
+        flags |= library.COMPUTE_POINT_CHARGE_FORCES
+    if any(structure.efield is not None for structure in structures):
+        flags |= library.COMPUTE_DIPOLE_MOMENTS
+
+    if (warm_start and initial_state is not None) or (
+        warm_start and context._warm_ready
+    ):
+        scc_start_mode = library.SCC_START_WARM
+    else:
+        scc_start_mode = library.SCC_START_FRESH
+
+    (
+        batch,
+        options,
+        atom_offsets_arr,
+        point_offsets_arr,
+        total_atoms,
+        total_points,
+        keepalive,
+    ) = _marshal_host_batch_and_options(
+        structures,
+        settings,
+        flags,
+        scc_start_mode,
+        library_instance,
+    )
+    nsystems = len(structures)
+
+    # Probe extents whenever export or observation buffers must be sized.
+    queried_info: Gfn2SccStateInfo | None = None
+    if export_state or observe_first_step:
+        queried_info = _query_gfn2_scc_state_info(structures, settings)
+
+    view_struct: library.Gfn2SccStateView | None = None
+    if initial_state is not None:
+        if not initial_state.valid:
+            raise XTBloomValueError(
+                "initial_state.valid is False; non-converged states cannot be imported"
+            )
+        view_struct = library.Gfn2SccStateView()
+        library._check_init(
+            "xtbloom_gfn2_scc_state_view_init",
+            library_instance.xtbloom_gfn2_scc_state_view_init(
+                ctypes.byref(view_struct), ctypes.sizeof(view_struct)
+            ),
+        )
+        view_struct.schema_version = int(initial_state.schema_version)
+        view_struct.model = int(initial_state.model)
+        view_struct.batch_size = int(initial_state.batch_size)
+        view_struct.total_atoms = int(initial_state.total_atoms)
+        view_struct.total_shells = int(initial_state.total_shells)
+        view_struct.total_orbitals = int(initial_state.total_orbitals)
+        view_struct.total_spin_shells = int(initial_state.total_spin_shells)
+        view_struct.total_spin_atoms = int(initial_state.total_spin_atoms)
+        view_struct.representation_hash = int(initial_state.representation_hash)
+
+        def bind_view_const(
+            attr_name: str, arr: np.ndarray | None, dtype: npt.DTypeLike
+        ) -> None:
+            if arr is None:
+                return
+            owner = np.ascontiguousarray(arr, dtype=dtype)
+            if owner.size == 0:
+                return
+            keepalive.append(owner)
+            setattr(
+                view_struct,
+                attr_name,
+                library.ConstBuffer(
+                    ctypes.cast(owner.ctypes.data, ctypes.c_void_p),
+                    owner.nbytes,
+                    library.MEMORY_HOST,
+                    0,
+                ),
+            )
+
+        bind_view_const("shell_offsets", initial_state.shell_offsets, np.int64)
+        bind_view_const("orbital_offsets", initial_state.orbital_offsets, np.int64)
+        bind_view_const(
+            "valence_electrons", initial_state.valence_electrons, np.float64
+        )
+        bind_view_const("shell_charges", initial_state.shell_charges, np.float64)
+        bind_view_const("atomic_dipoles", initial_state.atomic_dipoles, np.float64)
+        bind_view_const(
+            "atomic_quadrupoles", initial_state.atomic_quadrupoles, np.float64
+        )
+
+    export_struct: library.Gfn2SccStateExport | None = None
+    exp_shell_offsets: np.ndarray | None = None
+    exp_orbital_offsets: np.ndarray | None = None
+    exp_valence_electrons: np.ndarray | None = None
+    exp_qsh: np.ndarray | None = None
+    exp_dip: np.ndarray | None = None
+    exp_quad: np.ndarray | None = None
+    if export_state:
+        assert queried_info is not None
+        export_struct = library.Gfn2SccStateExport()
+        library._check_init(
+            "xtbloom_gfn2_scc_state_export_init",
+            library_instance.xtbloom_gfn2_scc_state_export_init(
+                ctypes.byref(export_struct), ctypes.sizeof(export_struct)
+            ),
+        )
+        export_struct.shell_offsets, exp_shell_offsets = library.empty_result_shape(
+            nsystems + 1, ctypes.c_int64, np.int64
+        )
+        export_struct.orbital_offsets, exp_orbital_offsets = library.empty_result_shape(
+            nsystems + 1, ctypes.c_int64, np.int64
+        )
+        export_struct.valence_electrons, exp_valence_electrons = (
+            library.empty_result_shape(nsystems, ctypes.c_double, np.float64)
+        )
+        export_struct.shell_charges, exp_qsh = library.empty_result_shape(
+            queried_info.total_spin_shells, ctypes.c_double, np.float64
+        )
+        export_struct.atomic_dipoles, exp_dip = library.empty_result_shape(
+            (queried_info.total_spin_atoms, 3), ctypes.c_double, np.float64
+        )
+        export_struct.atomic_quadrupoles, exp_quad = library.empty_result_shape(
+            (queried_info.total_spin_atoms, 6), ctypes.c_double, np.float64
+        )
+        keepalive.extend(
+            [
+                exp_shell_offsets,
+                exp_orbital_offsets,
+                exp_valence_electrons,
+                exp_qsh,
+                exp_dip,
+                exp_quad,
+            ]
+        )
+
+    obs_struct: library.Gfn2SccObservation | None = None
+    obs_qsh: np.ndarray | None = None
+    obs_qat: np.ndarray | None = None
+    obs_dip: np.ndarray | None = None
+    obs_quad: np.ndarray | None = None
+    obs_h1: np.ndarray | None = None
+    obs_rms: np.ndarray | None = None
+    obs_max: np.ndarray | None = None
+    if observe_first_step:
+        assert queried_info is not None
+        obs_struct = library.Gfn2SccObservation()
+        library._check_init(
+            "xtbloom_gfn2_scc_observation_init",
+            library_instance.xtbloom_gfn2_scc_observation_init(
+                ctypes.byref(obs_struct), ctypes.sizeof(obs_struct)
+            ),
+        )
+        obs_struct.consumed_shell_charges, obs_qsh = library.empty_result_shape(
+            queried_info.total_spin_shells, ctypes.c_double, np.float64
+        )
+        obs_struct.consumed_atomic_charges, obs_qat = library.empty_result_shape(
+            queried_info.total_spin_atoms, ctypes.c_double, np.float64
+        )
+        obs_struct.consumed_atomic_dipoles, obs_dip = library.empty_result_shape(
+            (queried_info.total_spin_atoms, 3), ctypes.c_double, np.float64
+        )
+        obs_struct.consumed_atomic_quadrupoles, obs_quad = library.empty_result_shape(
+            (queried_info.total_spin_atoms, 6), ctypes.c_double, np.float64
+        )
+        obs_struct.first_hamiltonian, obs_h1 = library.empty_result_shape(
+            queried_info.total_hamiltonian_elements, ctypes.c_double, np.float64
+        )
+        obs_struct.first_residual_rms, obs_rms = library.empty_result_shape(
+            nsystems, ctypes.c_double, np.float64
+        )
+        obs_struct.first_residual_max, obs_max = library.empty_result_shape(
+            nsystems, ctypes.c_double, np.float64
+        )
+        keepalive.extend(
+            [obs_qsh, obs_qat, obs_dip, obs_quad, obs_h1, obs_rms, obs_max]
+        )
+
+    result = library.BatchResult()
+    library._check_init(
+        "xtbloom_batch_result_init",
+        library_instance.xtbloom_batch_result_init(
+            ctypes.byref(result), ctypes.sizeof(result)
+        ),
+    )
+    energies = np.empty(nsystems, dtype=np.float64)
+    forces = np.empty((total_atoms, 3), dtype=np.float64)
+    charges = np.empty(total_atoms, dtype=np.float64)
+    point_charge_forces = (
+        np.empty((total_points, 3), dtype=np.float64) if total_points else None
+    )
+    dipole_moments = (
+        np.empty((nsystems, 3), dtype=np.float64)
+        if bool(flags & library.COMPUTE_DIPOLE_MOMENTS)
+        else None
+    )
+    scc_iterations = np.empty(nsystems, dtype=np.int32)
+    scc_converged = np.empty(nsystems, dtype=np.uint8)
+    per_system_status = np.empty(nsystems, dtype=np.int32)
+
+    def bind_result_out(
+        field_name: str, owner: np.ndarray | None, requested: bool
+    ) -> None:
+        if not requested or owner is None:
+            setattr(result, field_name, library.Buffer(None, 0, library.MEMORY_HOST, 0))
+            return
+        keepalive.append(owner)
+        setattr(
+            result,
+            field_name,
+            library.Buffer(
+                ctypes.cast(owner.ctypes.data, ctypes.c_void_p),
+                owner.nbytes,
+                library.MEMORY_HOST,
+                0,
+            ),
+        )
+
+    bind_result_out("energies", energies, True)
+    bind_result_out("forces", forces, True)
+    bind_result_out("atomic_charges", charges, True)
+    bind_result_out(
+        "point_charge_forces",
+        point_charge_forces,
+        bool(flags & library.COMPUTE_POINT_CHARGE_FORCES),
+    )
+    bind_result_out(
+        "dipole_moments",
+        dipole_moments,
+        bool(flags & library.COMPUTE_DIPOLE_MOMENTS),
+    )
+    bind_result_out("scc_iterations", scc_iterations, True)
+    bind_result_out("scc_converged", scc_converged, True)
+    bind_result_out("per_system_status", per_system_status, True)
+
+    context_handle = context._create()
+    status = library_instance.xtbloom_compute_gfn2_scc(
+        context_handle,
+        ctypes.byref(batch),
+        ctypes.byref(options),
+        ctypes.byref(view_struct) if view_struct is not None else None,
+        ctypes.byref(result),
+        ctypes.byref(export_struct) if export_struct is not None else None,
+        ctypes.byref(obs_struct) if obs_struct is not None else None,
+    )
+    if status != library.STATUS_SUCCESS:
+        _raise_gfn2_scc_status("xtbloom_compute_gfn2_scc", status)
+
+    context._warm_ready = bool(
+        np.all(per_system_status == library.STATUS_SUCCESS)
+        and np.all(scc_converged == 1)
+    )
+
+    computed = _ComputedBatch(
+        energies=energies,
+        forces=forces,
+        charges=charges,
+        point_charge_forces=point_charge_forces,
+        dipole_moments=dipole_moments,
+        strain_derivatives=None,
+        scc_iterations=scc_iterations,
+        scc_converged=scc_converged,
+        per_system_status=per_system_status,
+        result_flags=int(result.flags),
+        atom_offsets=atom_offsets_arr,
+        point_offsets=point_offsets_arr,
+        keepalive=[],
+    )
+
+    exported_out: Gfn2SccState | None = None
+    if export_struct is not None:
+        assert exp_qsh is not None
+        assert exp_dip is not None
+        assert exp_quad is not None
+        exported_out = Gfn2SccState(
+            schema_version=int(export_struct.schema_version),
+            model=int(export_struct.model),
+            batch_size=int(export_struct.batch_size),
+            total_atoms=int(export_struct.total_atoms),
+            total_shells=int(export_struct.total_shells),
+            total_orbitals=int(export_struct.total_orbitals),
+            total_spin_shells=int(export_struct.total_spin_shells),
+            total_spin_atoms=int(export_struct.total_spin_atoms),
+            representation_hash=int(export_struct.representation_hash),
+            shell_charges=exp_qsh,
+            atomic_dipoles=exp_dip,
+            atomic_quadrupoles=exp_quad,
+            shell_offsets=exp_shell_offsets,
+            orbital_offsets=exp_orbital_offsets,
+            valence_electrons=exp_valence_electrons,
+            valid=bool(export_struct.valid == 1),
+        )
+
+    observation_out: Gfn2SccObservation | None = None
+    if obs_struct is not None:
+        assert obs_qsh is not None
+        assert obs_qat is not None
+        assert obs_dip is not None
+        assert obs_quad is not None
+        assert obs_h1 is not None
+        assert obs_rms is not None
+        assert obs_max is not None
+        observation_out = Gfn2SccObservation(
+            consumed_shell_charges=obs_qsh,
+            consumed_atomic_charges=obs_qat,
+            consumed_atomic_dipoles=obs_dip,
+            consumed_atomic_quadrupoles=obs_quad,
+            first_hamiltonian=obs_h1,
+            first_residual_rms=obs_rms,
+            first_residual_max=obs_max,
+        )
+
+    return computed, exported_out, observation_out
+
+
 # --- calculators -------------------------------------------------------------------
 
 
@@ -2175,6 +2897,34 @@ class Calculator(Structure):
         )
         _raise_on_failure(computed)
         return Result(computed, index=0)
+
+    def query_gfn2_scc_state_info(self) -> Gfn2SccStateInfo:
+        """Query canonical GFN2 reduced SCC state extents and representation hash."""
+        return _query_gfn2_scc_state_info([self], self._settings)
+
+    def singlepoint_gfn2_scc(
+        self,
+        *,
+        initial_state: Gfn2SccState | None = None,
+        export_state: bool = False,
+        observe_first_step: bool = False,
+    ) -> Gfn2SccTransactionResult:
+        """Run a CPU FP64 GFN2 single-point with optional SCC state import/export."""
+        computed, exported, observation = _execute_gfn2_scc_transaction(
+            self._context,
+            [self],
+            self._settings,
+            warm_start=self._warm_start,
+            initial_state=initial_state,
+            export_state=export_state,
+            observe_first_step=observe_first_step,
+        )
+        _raise_on_failure(computed)
+        return Gfn2SccTransactionResult(
+            result=Result(computed, index=0),
+            exported_state=exported,
+            observation=observation,
+        )
 
     def hessian(
         self,
@@ -2578,6 +3328,37 @@ class BatchCalculator:
             batch_result.raise_for_status()
         return batch_result
 
+    def query_gfn2_scc_state_info(self) -> Gfn2SccStateInfo:
+        """Query canonical GFN2 reduced SCC state extents and representation hash."""
+        return _query_gfn2_scc_state_info(self._structures, self._settings)
+
+    def compute_gfn2_scc(
+        self,
+        *,
+        initial_state: Gfn2SccState | None = None,
+        export_state: bool = False,
+        observe_first_step: bool = False,
+        raise_on_failure: bool = False,
+    ) -> Gfn2SccTransactionResult:
+        """Run the batch through ``xtbloom_compute_gfn2_scc`` in input order."""
+        computed, exported, observation = _execute_gfn2_scc_transaction(
+            self._context,
+            self._structures,
+            self._settings,
+            warm_start=self._warm_start,
+            initial_state=initial_state,
+            export_state=export_state,
+            observe_first_step=observe_first_step,
+        )
+        batch_result = BatchResult(computed, self._structures)
+        if raise_on_failure:
+            batch_result.raise_for_status()
+        return Gfn2SccTransactionResult(
+            result=batch_result,
+            exported_state=exported,
+            observation=observation,
+        )
+
     def hessian(
         self,
         step: float = 5.0e-3,
@@ -2644,6 +3425,10 @@ __all__ = [
     "Calculator",
     "ChargeResponse",
     "Context",
+    "Gfn2SccObservation",
+    "Gfn2SccState",
+    "Gfn2SccStateInfo",
+    "Gfn2SccTransactionResult",
     "PointCharge",
     "Result",
     "Structure",

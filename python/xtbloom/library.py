@@ -52,6 +52,7 @@ from ._abi_types import (
     DLPACK_DTYPE_INT,
     DLPACK_DTYPE_UINT,
     DLPACK_MAX_NDIM,
+    GFN2_SCC_STATE_SCHEMA_REDUCED_V1,
     INTERACTION_ALPB_SOLVATION,
     INTERACTION_ATOMIC_POTENTIAL_GRID,
     INTERACTION_D3_DISPERSION,
@@ -102,6 +103,10 @@ from ._abi_types import (
     ConstBuffer,
     ContextOptions,
     DlpackView,
+    Gfn2SccObservation,
+    Gfn2SccStateExport,
+    Gfn2SccStateInfo,
+    Gfn2SccStateView,
     Interaction,
     RequestInfo,
     ResultOwnerOptions,
@@ -311,6 +316,7 @@ def _configure_library(library: ctypes.CDLL) -> None:
     ]
     library.xtbloom_compute.restype = ctypes.c_int32
     _configure_request_api(library)
+    _configure_gfn2_scc_api(library)
 
 
 _REQUEST_API_SYMBOLS = (
@@ -451,6 +457,101 @@ def request_api_available(library: ctypes.CDLL | None = None) -> bool:
     """Return whether the resolved native library has the complete request ABI."""
     handle = load_library() if library is None else library
     return _REQUEST_API_AVAILABILITY.get(handle, False)
+
+
+_GFN2_SCC_API_SYMBOLS = (
+    "xtbloom_gfn2_scc_state_info_init",
+    "xtbloom_gfn2_scc_state_view_init",
+    "xtbloom_gfn2_scc_state_export_init",
+    "xtbloom_gfn2_scc_observation_init",
+    "xtbloom_gfn2_scc_query_state_info",
+    "xtbloom_compute_gfn2_scc",
+)
+_GFN2_SCC_API_AVAILABILITY: weakref.WeakKeyDictionary[object, bool] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _configure_gfn2_scc_api(library: ctypes.CDLL) -> bool:
+    """Configure the additive GFN2 SCC initial-state ABI when available.
+
+    Older ABI-compatible core libraries loaded through ``XTBLOOM_LIBRARY``
+    remain usable for synchronous ``xtbloom_compute`` when the entire additive
+    group is absent, whereas partial symbol availability fails closed.
+    """
+    missing = [name for name in _GFN2_SCC_API_SYMBOLS if not hasattr(library, name)]
+    if len(missing) == len(_GFN2_SCC_API_SYMBOLS):
+        _GFN2_SCC_API_AVAILABILITY[library] = False
+        return False
+    if missing:
+        missing_list = ", ".join(missing)
+        raise XTBloomRuntimeError(
+            "incompatible xtbloom shared library: the GFN2 SCC state ABI symbol "
+            f"group is incomplete; missing {missing_list}"
+        )
+
+    symbols: dict[str, Any] = {
+        name: getattr(library, name) for name in _GFN2_SCC_API_SYMBOLS
+    }
+    symbols["xtbloom_gfn2_scc_state_info_init"].argtypes = [
+        ctypes.POINTER(Gfn2SccStateInfo),
+        ctypes.c_size_t,
+    ]
+    symbols["xtbloom_gfn2_scc_state_info_init"].restype = ctypes.c_int32
+    symbols["xtbloom_gfn2_scc_state_view_init"].argtypes = [
+        ctypes.POINTER(Gfn2SccStateView),
+        ctypes.c_size_t,
+    ]
+    symbols["xtbloom_gfn2_scc_state_view_init"].restype = ctypes.c_int32
+    symbols["xtbloom_gfn2_scc_state_export_init"].argtypes = [
+        ctypes.POINTER(Gfn2SccStateExport),
+        ctypes.c_size_t,
+    ]
+    symbols["xtbloom_gfn2_scc_state_export_init"].restype = ctypes.c_int32
+    symbols["xtbloom_gfn2_scc_observation_init"].argtypes = [
+        ctypes.POINTER(Gfn2SccObservation),
+        ctypes.c_size_t,
+    ]
+    symbols["xtbloom_gfn2_scc_observation_init"].restype = ctypes.c_int32
+    symbols["xtbloom_gfn2_scc_query_state_info"].argtypes = [
+        ctypes.POINTER(Batch),
+        ctypes.POINTER(ComputeOptions),
+        ctypes.POINTER(Gfn2SccStateInfo),
+        Buffer,
+        Buffer,
+        Buffer,
+    ]
+    symbols["xtbloom_gfn2_scc_query_state_info"].restype = ctypes.c_int32
+    symbols["xtbloom_compute_gfn2_scc"].argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(Batch),
+        ctypes.POINTER(ComputeOptions),
+        ctypes.POINTER(Gfn2SccStateView),
+        ctypes.POINTER(BatchResult),
+        ctypes.POINTER(Gfn2SccStateExport),
+        ctypes.POINTER(Gfn2SccObservation),
+    ]
+    symbols["xtbloom_compute_gfn2_scc"].restype = ctypes.c_int32
+    _GFN2_SCC_API_AVAILABILITY[library] = True
+    return True
+
+
+def gfn2_scc_api_available(library: ctypes.CDLL | None = None) -> bool:
+    """Return whether the resolved library exposes the GFN2 SCC state ABI."""
+    handle = load_library() if library is None else library
+    return _GFN2_SCC_API_AVAILABILITY.get(handle, False)
+
+
+def require_gfn2_scc_api(library: ctypes.CDLL | None = None) -> ctypes.CDLL:
+    """Return the library handle or fail closed if GFN2 SCC symbols are absent."""
+    handle = load_library() if library is None else library
+    if not gfn2_scc_api_available(handle):
+        raise XTBloomRuntimeError(
+            "the loaded xTBloom core does not support GFN2 SCC initial-state "
+            "transactions",
+            STATUS_NOT_SUPPORTED,
+        )
+    return handle
 
 
 _lib: ctypes.CDLL | None = None
@@ -1078,6 +1179,7 @@ __all__ = [
     "DLPACK_DTYPE_INT",
     "DLPACK_DTYPE_UINT",
     "DLPACK_MAX_NDIM",
+    "GFN2_SCC_STATE_SCHEMA_REDUCED_V1",
     "INTERACTION_ALPB_SOLVATION",
     "INTERACTION_ATOMIC_POTENTIAL_GRID",
     "INTERACTION_D3_DISPERSION",
@@ -1128,6 +1230,10 @@ __all__ = [
     "ConstBuffer",
     "ContextOptions",
     "DlpackView",
+    "Gfn2SccObservation",
+    "Gfn2SccStateExport",
+    "Gfn2SccStateInfo",
+    "Gfn2SccStateView",
     "Interaction",
     "Plan",
     "RequestInfo",
@@ -1140,9 +1246,11 @@ __all__ = [
     "get_last_error",
     "get_library",
     "get_version",
+    "gfn2_scc_api_available",
     "host_const",
     "library_path",
     "load_library",
     "require_compute_options_v3",
+    "require_gfn2_scc_api",
     "status_string",
 ]
