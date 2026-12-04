@@ -712,14 +712,38 @@ static int check_gfn2_scc_descriptors_and_probes(xtbloom_context_t* cpu_context)
   /* Verify future-extended (sizeof + 16) initializers never write beyond the V1
    * layout known by this library version. */
   uint8_t ext_info[sizeof(xtbloom_gfn2_scc_state_info_t) + 32u];
+  uint8_t ext_view[sizeof(xtbloom_gfn2_scc_state_view_t) + 32u];
+  uint8_t ext_export[sizeof(xtbloom_gfn2_scc_state_export_t) + 32u];
+  uint8_t ext_obs[sizeof(xtbloom_gfn2_scc_observation_t) + 32u];
   memset(ext_info, 0xa5, sizeof(ext_info));
+  memset(ext_view, 0xa5, sizeof(ext_view));
+  memset(ext_export, 0xa5, sizeof(ext_export));
+  memset(ext_obs, 0xa5, sizeof(ext_obs));
   if (xtbloom_gfn2_scc_state_info_init((xtbloom_gfn2_scc_state_info_t*)ext_info,
                                        sizeof(xtbloom_gfn2_scc_state_info_t) + 16u) !=
-      XTBLOOM_STATUS_SUCCESS) {
+          XTBLOOM_STATUS_SUCCESS ||
+      xtbloom_gfn2_scc_state_view_init((xtbloom_gfn2_scc_state_view_t*)ext_view,
+                                       sizeof(xtbloom_gfn2_scc_state_view_t) + 16u) !=
+          XTBLOOM_STATUS_SUCCESS ||
+      xtbloom_gfn2_scc_state_export_init((xtbloom_gfn2_scc_state_export_t*)ext_export,
+                                         sizeof(xtbloom_gfn2_scc_state_export_t) + 16u) !=
+          XTBLOOM_STATUS_SUCCESS ||
+      xtbloom_gfn2_scc_observation_init((xtbloom_gfn2_scc_observation_t*)ext_obs,
+                                        sizeof(xtbloom_gfn2_scc_observation_t) + 16u) !=
+          XTBLOOM_STATUS_SUCCESS) {
     return 0;
   }
   for (size_t i = sizeof(xtbloom_gfn2_scc_state_info_t); i < sizeof(ext_info); ++i) {
     if (ext_info[i] != 0xa5u) return 0;
+  }
+  for (size_t i = sizeof(xtbloom_gfn2_scc_state_view_t); i < sizeof(ext_view); ++i) {
+    if (ext_view[i] != 0xa5u) return 0;
+  }
+  for (size_t i = sizeof(xtbloom_gfn2_scc_state_export_t); i < sizeof(ext_export); ++i) {
+    if (ext_export[i] != 0xa5u) return 0;
+  }
+  for (size_t i = sizeof(xtbloom_gfn2_scc_observation_t); i < sizeof(ext_obs); ++i) {
+    if (ext_obs[i] != 0xa5u) return 0;
   }
 
   /* Query state metadata on H2 without requiring an LP64 linear-algebra runtime. */

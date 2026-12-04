@@ -8,8 +8,23 @@
 #include <vector>
 
 #include "xtbloom/xtbloom.h"
+#include "xtbloom/xtbloom_external_energy.h"
 
 namespace {
+
+xtbloom_status_t noop_external_energy_callback(
+    void*, int64_t, xtbloom_external_energy_phase_t, int32_t, int64_t, int64_t, const int32_t*,
+    int64_t, const double*, int64_t, const int64_t*, int64_t, int64_t, int64_t, const int64_t*,
+    int64_t, const int64_t*, int64_t, const uint8_t*, int64_t, const uint8_t*, int64_t, int64_t,
+    int64_t, double, int32_t, const double*, int64_t, const double*, int64_t, const double*,
+    int64_t, int64_t, int64_t, const int64_t*, int64_t, const int64_t*, int64_t, const uint8_t*,
+    int64_t, const double*, int64_t, const double*, int64_t, double*, int64_t, double*, int64_t,
+    double* energy) {
+  if (energy != nullptr) {
+    *energy = 0.0;
+  }
+  return XTBLOOM_STATUS_SUCCESS;
+}
 
 xtbloom_const_buffer_t host_in(const void* data, std::size_t size_bytes) {
   return {data, size_bytes, XTBLOOM_MEMORY_HOST, 0u};
@@ -929,6 +944,21 @@ bool test_fail_closed_validation_preserves_canaries_and_warm_checkpoint() {
   REQUIRE_TRUE(adaptive_res.energies[0] == -777.0);
   xtbloom_context_destroy(adaptive_ctx);
   unsetenv("XTBLOOM_CPU_PRECISION");
+
+  // 7. Verify contexts with an attached external_energy_callback reject xtbloom_compute_gfn2_scc
+  //    under cpu_transaction_mutex after INVALID_ARGUMENT descriptor validation.
+  xtbloom_context_t* cb_ctx = nullptr;
+  REQUIRE_TRUE(xtbloom_context_create(&ctx_opts, &cb_ctx) == XTBLOOM_STATUS_SUCCESS);
+  REQUIRE_TRUE(xtbloom_context_set_external_energy_callback(cb_ctx, &noop_external_energy_callback,
+                                                            nullptr) == XTBLOOM_STATUS_SUCCESS);
+  ResultStorage cb_res;
+  REQUIRE_TRUE(cb_res.init(3, 12, 1, flags));
+  REQUIRE_TRUE(xtbloom_compute_gfn2_scc(cb_ctx, nullptr, &options, nullptr, &cb_res.desc, nullptr,
+                                        nullptr) == XTBLOOM_STATUS_INVALID_ARGUMENT);
+  REQUIRE_TRUE(xtbloom_compute_gfn2_scc(cb_ctx, &batch, &options, nullptr, &cb_res.desc, nullptr,
+                                        nullptr) == XTBLOOM_STATUS_NOT_SUPPORTED);
+  REQUIRE_TRUE(cb_res.energies[0] == -777.0 && cb_res.desc.flags == 0xdeadbeefu);
+  xtbloom_context_destroy(cb_ctx);
 
   return true;
 }
