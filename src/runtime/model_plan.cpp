@@ -39,6 +39,13 @@ void copy_host_elements(const void* source, std::size_t count, std::vector<T>& d
   }
 }
 
+template <typename T>
+T load_host_element(const void* source, std::size_t index) noexcept {
+  T value{};
+  std::memcpy(&value, static_cast<const T*>(source) + index, sizeof(T));
+  return value;
+}
+
 bool has_lattice_suffix_buffers(const xtbloom_batch_t& batch) noexcept {
   return batch.struct_size >= XTBLOOM_BATCH_V4_SIZE &&
          (batch.cell_matrices.data != nullptr || batch.cell_matrices.size_bytes != 0u ||
@@ -194,20 +201,16 @@ struct FixedTopology {
         /* An explicit all-NONE zero-cell V4 suffix remains equivalent to an
          * absent molecular suffix; any active periodic axis or nonzero cell
          * violates the molecular plan topology. */
-        const auto* axes_bytes = static_cast<const std::byte*>(batch.periodic_axes.data);
-        const auto* cell_bytes = static_cast<const std::byte*>(batch.cell_matrices.data);
         for (std::int64_t system = 0; system < batch_size; ++system) {
-          std::int32_t mask = 0;
-          std::memcpy(&mask, axes_bytes + static_cast<std::size_t>(system) * sizeof(std::int32_t),
-                      sizeof(mask));
+          const auto mask = load_host_element<std::int32_t>(batch.periodic_axes.data,
+                                                            static_cast<std::size_t>(system));
           if (mask != XTBLOOM_PERIODIC_AXES_NONE) {
             return false;
           }
         }
         for (std::int64_t entry = 0; entry < batch_size * 9; ++entry) {
-          double value = 0.0;
-          std::memcpy(&value, cell_bytes + static_cast<std::size_t>(entry) * sizeof(double),
-                      sizeof(value));
+          const double value =
+              load_host_element<double>(batch.cell_matrices.data, static_cast<std::size_t>(entry));
           if (value != 0.0) {
             return false;
           }
@@ -219,10 +222,8 @@ struct FixedTopology {
                               batch.spin_channels.data != nullptr &&
                               batch.spin_channels.size_bytes != 0u;
     if (spin_present) {
-      const auto* current = static_cast<const std::byte*>(batch.spin_channels.data);
       for (std::size_t system = 0; system < spin_channels.size(); ++system) {
-        std::int32_t channels = 0;
-        std::memcpy(&channels, current + system * sizeof(channels), sizeof(channels));
+        std::int32_t channels = load_host_element<std::int32_t>(batch.spin_channels.data, system);
         if (channels == 0) {
           channels = unpaired_electrons[system] == 0 ? 1 : 2;
         }
